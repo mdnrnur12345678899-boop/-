@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">RC TOOLS</string>
+    <string name="accessibility_service_label">RC Assistant</string>
+    <string name="accessibility_service_description">Assists supported registration steps cleanly when enabled by the user.</string>
+</resources>
