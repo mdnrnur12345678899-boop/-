@@ -140,7 +140,7 @@ fun ControlPanel(
         modifier = Modifier
             .fillMaxWidth()
             .background(palette.panelBackground)
-            .statusBarsPadding()
+            .let { if (LocalInFloatingOverlay.current) it else it.statusBarsPadding() }
             .padding(horizontal = 10.dp, vertical = 4.dp)
     ) {
         // Top Header Bar
@@ -239,23 +239,30 @@ fun ControlPanel(
 
         Spacer(modifier = Modifier.height(6.dp))
 
-        // Row 1: FB, UID, Cookies, Delete, Menu (internal mbasic removed)
+        // Row 1: FB, Mbasic, UID, Cookies, Delete, Menu
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(5.dp)
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             ActionPill(
                 label = "FB",
                 color = BtnFbBlue,
                 testTag = "btn_fb",
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(0.9f),
                 onClick = onFbClick
+            )
+            ActionPill(
+                label = "Mbasic",
+                color = Color(0xFF0EA5E9),
+                testTag = "btn_mbasic",
+                modifier = Modifier.weight(1.15f),
+                onClick = onMbasicClick
             )
             ActionPill(
                 label = "UID",
                 color = BtnUidBlue,
                 testTag = "btn_uid",
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(0.9f),
                 onClick = onUidClick
             )
             ActionPill(

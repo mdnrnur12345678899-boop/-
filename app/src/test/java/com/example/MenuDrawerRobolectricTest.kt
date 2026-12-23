@@ -144,19 +144,17 @@ class MenuDrawerRobolectricTest {
     }
 
     @Test
-    fun `defaults use 1x check, RealPhone ON, permanent dark app UI, and toggleable browser dark mode`() {
+    fun `defaults use 1x check, RealPhone ON, and permanent dark app UI`() {
         composeRule.waitForIdle()
         val vm = ViewModelProvider(composeRule.activity)[MainViewModel::class.java]
         val defaultState = com.example.viewmodel.MainUiState()
         assertEquals(1, defaultState.checkConcurrency)
         assertTrue(defaultState.useRealDeviceIdentity)
         assertTrue(defaultState.isDarkTheme)
-        assertFalse(defaultState.isBrowserDarkEnabled)
 
         val state = vm.uiState.value
         assertTrue(state.useRealDeviceIdentity)
         assertTrue(state.isDarkTheme)
-        assertFalse(state.isBrowserDarkEnabled)
 
         vm.toggleTheme()
         assertTrue(vm.uiState.value.isDarkTheme)
@@ -165,20 +163,8 @@ class MenuDrawerRobolectricTest {
         composeRule.mainClock.advanceTimeBy(600L)
         composeRule.waitForIdle()
 
-        composeRule.onNodeWithTag("menu_browser_dark_toggle")
-            .performScrollTo()
-            .assertIsDisplayed()
-            .performClick()
-        composeRule.mainClock.advanceTimeBy(300L)
-        composeRule.waitForIdle()
-        assertTrue(vm.uiState.value.isBrowserDarkEnabled)
-
         composeRule.onNodeWithTag("menu_mail_card").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("menu_auto_page").performScrollTo().assertIsDisplayed()
-
-        // Restore default OFF
-        vm.toggleBrowserDark()
-        assertFalse(vm.uiState.value.isBrowserDarkEnabled)
     }
 
     @Test

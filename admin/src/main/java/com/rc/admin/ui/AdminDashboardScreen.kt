@@ -43,6 +43,7 @@ import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Group
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.PersonAdd
@@ -116,7 +117,7 @@ fun AdminDashboardScreen(
     onDownloadAgentApk: (AdminAgentDoc) -> Unit,
     onUpdateBlockStates: (agent: AdminAgentDoc, blockWorkerApp: Boolean, blockAgentPortal: Boolean) -> Unit,
     onRemoveAgent: (AdminAgentDoc) -> Unit,
-    onSendBroadcastNotice: (title: String, message: String, done: (Boolean, String?) -> Unit) -> Unit,
+    onSendBroadcastNotice: (title: String, message: String, mediaUrl: String, mediaType: String, mediaUri: Uri?, done: (Boolean, String?) -> Unit) -> Unit,
     onDeleteBroadcastNotice: (String) -> Unit,
     onSaveGlobalChannel: (enabled: Boolean, url: String, tutorialVideoUrl: String, newsChannelUrl: String, done: (Boolean, String?) -> Unit) -> Unit,
     onSubmitSupportTicket: (category: String, subject: String, message: String, senderTelegram: String, screenshotBase64: String, done: (Boolean, String?) -> Unit) -> Unit = { _, _, _, _, _, _ -> },
@@ -125,7 +126,13 @@ fun AdminDashboardScreen(
     onDismissBuiltApk: () -> Unit,
     onUserSearchQueryChange: (String) -> Unit,
     onSelectUserAgentFilter: (String?) -> Unit,
-    onToggleUserBlock: (AdminAgentUserDoc, Boolean) -> Unit
+    onToggleUserBlock: (AdminAgentUserDoc, Boolean) -> Unit,
+    onResetUserPassword: (AdminAgentUserDoc, String, (Boolean, String?) -> Unit) -> Unit = { _, _, _ -> },
+    onSaveVersionControl: (Boolean, Int, String, (Boolean, String?) -> Unit) -> Unit = { _, _, _, _ -> },
+    onDirectPushBuiltApk: (Int, String, String, Boolean, AdminAgentDoc?, (Boolean, String?) -> Unit) -> Unit = { _, _, _, _, _, _ -> },
+    onBuildUniversalApk: (String, (Boolean, String?) -> Unit) -> Unit = { _, _ -> },
+    onPublishAppUpdate: (Int, String, String, String, Boolean, String?, String, (Boolean, String?) -> Unit) -> Unit = { _, _, _, _, _, _, _, _ -> },
+    onClearAppUpdate: (String?, (Boolean, String?) -> Unit) -> Unit = { _, _ -> }
 ) {
     val context = LocalContext.current
     var showFormSheet by remember { mutableStateOf(false) }
@@ -133,6 +140,8 @@ fun AdminDashboardScreen(
     var showBroadcastSheet by remember { mutableStateOf(false) }
     var showChannelDialog by remember { mutableStateOf(false) }
     var showSupportTicketsSheet by remember { mutableStateOf(false) }
+    var showAllUsersSheet by remember { mutableStateOf(false) }
+    var showAppUpdateSheet by remember { mutableStateOf(false) }
     var editingAgent by remember { mutableStateOf<AdminAgentDoc?>(null) }
     var pendingDeleteAgent by remember { mutableStateOf<AdminAgentDoc?>(null) }
     var pendingBlockControlAgent by remember { mutableStateOf<AdminAgentDoc?>(null) }
@@ -399,37 +408,116 @@ fun AdminDashboardScreen(
                     val openTicketCount = uiState.supportTickets.count {
                         it.status == com.rc.admin.data.AdminSupportTicketDoc.STATUS_OPEN
                     }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = { showAllUsersSheet = true },
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("open_all_users_button"),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, AdminEmerald.copy(alpha = 0.7f))
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Group,
+                                contentDescription = "All Users",
+                                tint = AdminEmerald,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "All Users (${uiState.agentUsers.size})",
+                                color = AdminEmerald,
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = 12.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        OutlinedButton(
+                            onClick = { showSupportTicketsSheet = true },
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("open_support_tickets_button"),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(
+                                1.dp,
+                                (if (openTicketCount > 0) AdminRed else AdminCyan).copy(alpha = 0.7f)
+                            )
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.SupportAgent,
+                                contentDescription = "Support Tickets",
+                                tint = if (openTicketCount > 0) AdminRed else AdminCyan,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (openTicketCount > 0) {
+                                    "Tickets ($openTicketCount)"
+                                } else {
+                                    "Tickets (${uiState.supportTickets.size})"
+                                },
+                                color = if (openTicketCount > 0) AdminRed else AdminCyan,
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = 12.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
+                item {
+                    val vc = uiState.versionControl
+                    val updateBadge = when {
+                        vc.blockOldVersions -> "Old (< v${vc.minSupportedVersionCode}) OFF"
+                        uiState.appUpdate != null -> "v${uiState.appUpdate.versionName} Live"
+                        else -> "v4.0"
+                    }
+                    val accentCol = if (vc.blockOldVersions) AdminRed else AdminCyan
                     OutlinedButton(
-                        onClick = { showSupportTicketsSheet = true },
+                        onClick = { showAppUpdateSheet = true },
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = 48.dp)
-                            .testTag("open_support_tickets_button"),
+                            .testTag("open_app_update_version_control_button"),
                         shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(
-                            1.dp,
-                            (if (openTicketCount > 0) AdminRed else AdminCyan).copy(alpha = 0.7f)
-                        )
+                        border = BorderStroke(1.dp, accentCol.copy(alpha = 0.72f))
                     ) {
                         Icon(
-                            imageVector = Icons.Filled.SupportAgent,
-                            contentDescription = "Support Tickets",
-                            tint = if (openTicketCount > 0) AdminRed else AdminCyan,
+                            imageVector = Icons.Filled.SystemUpdateAlt,
+                            contentDescription = "App Update and Version Control",
+                            tint = accentCol,
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = if (openTicketCount > 0) {
-                                "Support Tickets ($openTicketCount Open)"
-                            } else {
-                                "Support Tickets (${uiState.supportTickets.size})"
-                            },
-                            color = if (openTicketCount > 0) AdminRed else AdminCyan,
+                            text = "App Update & Version Control",
+                            color = Color.White,
                             fontWeight = FontWeight.ExtraBold,
-                            fontSize = 13.sp,
+                            fontSize = 12.5.sp,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
                         )
+                        Surface(
+                            color = accentCol.copy(alpha = 0.18f),
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            Text(
+                                text = updateBadge,
+                                color = accentCol,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
                     }
                 }
 
@@ -689,6 +777,7 @@ fun AdminDashboardScreen(
         BroadcastNoticesSheet(
             notices = uiState.notices,
             isWorking = uiState.isWorking,
+            uploadProgress = uiState.mediaUploadProgress,
             onDismiss = { showBroadcastSheet = false },
             onSendNotice = onSendBroadcastNotice,
             onDeleteNotice = onDeleteBroadcastNotice
@@ -711,6 +800,38 @@ fun AdminDashboardScreen(
             onDismiss = { showSupportTicketsSheet = false },
             onSubmitTicket = onSubmitSupportTicket,
             onResolveTicket = onResolveSupportTicket
+        )
+    }
+
+    if (showAllUsersSheet) {
+        AllUsersSheet(
+            users = uiState.agentUsers,
+            agents = uiState.agents,
+            isLoading = uiState.isLoadingUsers,
+            searchQuery = uiState.userSearchQuery,
+            selectedAgentId = uiState.selectedUserAgentFilter,
+            onSearchQueryChange = onUserSearchQueryChange,
+            onSelectAgentFilter = onSelectUserAgentFilter,
+            onToggleBlock = onToggleUserBlock,
+            onResetPassword = onResetUserPassword,
+            onDismiss = { showAllUsersSheet = false }
+        )
+    }
+
+    if (showAppUpdateSheet) {
+        AdminAppUpdateSheet(
+            currentUpdate = uiState.appUpdate,
+            versionControl = uiState.versionControl,
+            agents = uiState.agents,
+            isWorking = uiState.isWorking,
+            isBuildingUpdateApk = uiState.isBuildingUpdateApk,
+            apkPushProgress = uiState.apkPushProgress,
+            onSaveVersionControl = onSaveVersionControl,
+            onDirectPushBuiltApk = onDirectPushBuiltApk,
+            onBuildUniversalApk = onBuildUniversalApk,
+            onPublishManualUrl = onPublishAppUpdate,
+            onClearUpdate = onClearAppUpdate,
+            onDismiss = { showAppUpdateSheet = false }
         )
     }
 

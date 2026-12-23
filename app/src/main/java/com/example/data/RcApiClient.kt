@@ -106,7 +106,9 @@ data class NoticeItem(
     val id: Long,
     val timeSec: Long,
     val type: String,
-    val text: String
+    val text: String,
+    val mediaUrl: String = "",
+    val mediaType: String = "none"
 )
 
 data class NoticesFetchResult(
@@ -416,12 +418,22 @@ object RcApiClient {
         }
     }
 
+    private fun normalizeSlBase(rawBase: String): String {
+        val clean = rawBase.trim().trimEnd('/')
+        if (clean.isEmpty()) return ""
+        return when {
+            clean.endsWith("/api/v1/developer", ignoreCase = true) -> clean
+            clean.endsWith("/api/v1", ignoreCase = true) -> "$clean/developer"
+            else -> "$clean/api/v1/developer"
+        }
+    }
+
     suspend fun fetchBalance(
         baseUrl: String,
         apiKey: String,
         provider: NumberApiProvider = NumberApiProvider.STEX
     ): BalanceResult = withContext(Dispatchers.IO) {
-        val cleanBase = baseUrl.trimEnd('/')
+        val cleanBase = if (provider == NumberApiProvider.SL_VIRTUAL) normalizeSlBase(baseUrl) else baseUrl.trimEnd('/')
         val cleanKey = apiKey.trim()
         if (cleanBase.isEmpty() || cleanKey.isEmpty()) return@withContext BalanceResult(success = false)
         try {
@@ -437,7 +449,7 @@ object RcApiClient {
                             return@withContext BalanceResult(
                                 totalOtps = count,
                                 success = true,
-                                infoText = "🟢 Stex Active • $count recent OTPs"
+                                infoText = "🟢 Route Active • $count recent OTPs"
                             )
                         }
                     }
@@ -454,7 +466,7 @@ object RcApiClient {
                             val rateLimit = data?.optInt("rate_limit", 0) ?: 0
                             val bal = data?.optDouble("balance", Double.NaN) ?: Double.NaN
                             val currency = data?.optString("currency", "")?.trim() ?: ""
-                            val infoParts = mutableListOf("🟢 MK Active")
+                            val infoParts = mutableListOf("🟢 Route Active")
                             if (!bal.isNaN()) {
                                 infoParts.add(if (currency.isNotEmpty()) "$bal $currency" else "$bal")
                             }
@@ -505,7 +517,7 @@ object RcApiClient {
                 balance = bal,
                 currency = currency,
                 success = true,
-                infoText = "🟢 SL Active • $$balStr $currency$userSuffix"
+                infoText = "🟢 Route Active • $$balStr $currency$userSuffix"
             )
         } catch (_: Exception) {
             BalanceResult(success = false)
@@ -535,7 +547,7 @@ object RcApiClient {
                 balance = parsedBal,
                 currency = "USD",
                 success = true,
-                infoText = "🟢 Arzen Active • $$balStr USD$userSuffix"
+                infoText = "🟢 Route Active • $$balStr USD$userSuffix"
             )
         } catch (_: Exception) {
             BalanceResult(success = false)
@@ -842,10 +854,10 @@ object RcApiClient {
 
             RangeFetchResult(
                 items = items,
-                summaryText = "🟢 MK Access List: ${items.size} ranges"
+                summaryText = "🟢 Access List: ${items.size} ranges"
             )
         } catch (_: Exception) {
-            RangeFetchResult(error = "Invalid MK access_list response")
+            RangeFetchResult(error = "Invalid access list response")
         }
     }
 
@@ -955,13 +967,13 @@ object RcApiClient {
                 }
 
             val summary = if (totalHits > 0) {
-                "🟢 MK Radar: $totalHits hits • ${items.size} ranges"
+                "🟢 Live Feed: $totalHits hits • ${items.size} ranges"
             } else {
-                "🟢 MK Radar Online (0 recent hits)"
+                "🟢 Live Feed Online (0 recent hits)"
             }
             RangeFetchResult(items = items, summaryText = summary)
         } catch (_: Exception) {
-            RangeFetchResult(error = "Invalid MK radar response")
+            RangeFetchResult(error = "Invalid radar response")
         }
     }
 
@@ -999,24 +1011,30 @@ object RcApiClient {
 
                     val batchTag = obj.optString("tag", "").trim()
                     val lastAt = parseTimestampMs(obj, "receivedAt", "received_at")
-                    val countryIso = CountryDialCodeHelper.detectFromPhoneNumber(rid)?.isoCode ?: ""
+                    val countryName = obj.optString("country", "").trim()
+                    val countryIso = obj.optString("countryCode", "").trim().uppercase()
+                        .ifEmpty { CountryDialCodeHelper.detectFromPhoneNumber(rid)?.isoCode ?: "" }
                     val key = "$rid|$batchTag"
                     totalHits++
 
-                    val msgPreview = obj.optString("message", obj.optString("sms", "")).trim()
+                    val msgPreview = obj.optString("rawSnippet", "")
+                        .ifEmpty { obj.optString("fullSms", "") }
+                        .ifEmpty { obj.optString("message", "") }
+                        .ifEmpty { obj.optString("sms", "") }
+                        .trim()
                     val app = SmsClassificationHelper.detectFbApp(msgPreview)
                     val otpT = SmsClassificationHelper.detectOtpType(msgPreview)
                     val lang = SmsClassificationHelper.detectSmsLanguage(msgPreview)
                     val prev = accMap[key]
                     if (prev == null) {
-                        val badgeTag = listOf(service, batchTag).filter { it.isNotEmpty() }.joinToString(" • ")
+                        val badgeTag = listOf(service, countryName).filter { it.isNotEmpty() }.joinToString(" • ")
                         accMap[key] = TerminalRangeItem(
                             rangeRaw = display,
                             rid = rid,
                             hits = 1,
                             highTraffic = isFb,
                             lastAt = lastAt,
-                            tag = badgeTag.ifEmpty { "SL Live" },
+                            tag = badgeTag.ifEmpty { "Live" },
                             countryCode = countryIso,
                             batchTag = batchTag,
                             serviceName = service,
@@ -1049,10 +1067,10 @@ object RcApiClient {
             )
             RangeFetchResult(
                 items = items,
-                summaryText = if (totalHits > 0) "🟢 SL Console: $totalHits hits • ${items.size} ranges" else "🟢 SL Console Online (0 hits)"
+                summaryText = if (totalHits > 0) "🟢 Live Console: $totalHits hits • ${items.size} ranges" else "🟢 Live Console Online (0 hits)"
             )
         } catch (_: Exception) {
-            RangeFetchResult(error = "Invalid SL live-console response")
+            RangeFetchResult(error = "Invalid live-console response")
         }
     }
 
@@ -1097,7 +1115,7 @@ object RcApiClient {
                             rid = rid,
                             rate = rate,
                             highTraffic = isFb,
-                            tag = badge.ifEmpty { iso.ifEmpty { "SL Stock" } },
+                            tag = badge.ifEmpty { iso.ifEmpty { "Live Stock" } },
                             countryCode = iso,
                             batchTag = batchTag,
                             serviceName = service.ifEmpty { "ANY (All Services)" },
@@ -1112,10 +1130,10 @@ object RcApiClient {
             )
             RangeFetchResult(
                 items = sorted,
-                summaryText = "🟢 SL Countries: ${sorted.size} batches"
+                summaryText = "🟢 Countries: ${sorted.size} batches"
             )
         } catch (_: Exception) {
-            RangeFetchResult(error = "Invalid SL available-countries response")
+            RangeFetchResult(error = "Invalid available-countries response")
         }
     }
 
@@ -1268,10 +1286,10 @@ object RcApiClient {
             )
             RangeFetchResult(
                 items = items,
-                summaryText = if (totalHits > 0) "🟢 Arzen Console: $totalHits hits • ${items.size} ranges" else "🟢 Arzen Console Online (0 hits)"
+                summaryText = if (totalHits > 0) "🟢 Live Console: $totalHits hits • ${items.size} ranges" else "🟢 Live Console Online (0 hits)"
             )
         } catch (_: Exception) {
-            RangeFetchResult(error = "Invalid Arzen console response")
+            RangeFetchResult(error = "Invalid console response")
         }
     }
 
@@ -1318,7 +1336,7 @@ object RcApiClient {
                             hits = hits,
                             highTraffic = isFb || hits >= 3,
                             lastAt = lastAt,
-                            tag = badge.ifEmpty { "Arzen Live" },
+                            tag = badge.ifEmpty { "Live" },
                             countryCode = countryIso,
                             serviceName = service.ifEmpty { "Live" }
                         )
@@ -1338,10 +1356,10 @@ object RcApiClient {
             )
             RangeFetchResult(
                 items = sorted,
-                summaryText = "🟢 Arzen Live: ${sorted.size} ranges"
+                summaryText = "🟢 Live: ${sorted.size} ranges"
             )
         } catch (_: Exception) {
-            RangeFetchResult(error = "Invalid Arzen ranges response")
+            RangeFetchResult(error = "Invalid ranges response")
         }
     }
 
@@ -1351,7 +1369,7 @@ object RcApiClient {
         tabIndex: Int,
         provider: NumberApiProvider = NumberApiProvider.STEX
     ): RangeFetchResult = withContext(Dispatchers.IO) {
-        val cleanBase = baseUrl.trimEnd('/')
+        val cleanBase = if (provider == NumberApiProvider.SL_VIRTUAL) normalizeSlBase(baseUrl) else baseUrl.trimEnd('/')
         val cleanKey = apiKey.trim()
         if (cleanBase.isEmpty() || cleanKey.isEmpty()) {
             return@withContext RangeFetchResult(error = "API Key / URL missing")
@@ -1381,10 +1399,10 @@ object RcApiClient {
         provider: NumberApiProvider,
         fbOnly: Boolean = true
     ): RangeFetchResult = withContext(Dispatchers.IO) {
-        val cleanBase = baseUrl.trimEnd('/')
+        val cleanBase = if (provider == NumberApiProvider.SL_VIRTUAL) normalizeSlBase(baseUrl) else baseUrl.trimEnd('/')
         val cleanKey = apiKey.trim()
         if (cleanBase.isEmpty() || cleanKey.isEmpty()) {
-            return@withContext RangeFetchResult(error = "${provider.shortLabel} Key missing")
+            return@withContext RangeFetchResult(error = "Key missing")
         }
         try {
             val rawRes = when (provider) {
@@ -1588,7 +1606,7 @@ object RcApiClient {
                     }
                     val rRes = radarDeferred.await()
                     val aRes = accessDeferred.await()
-                    mergeFbResults(rRes, aRes, "🟢 MK FB Radar")
+                    mergeFbResults(rRes, aRes, "🟢 FB Radar")
                 }
             }
         }
@@ -1625,7 +1643,7 @@ object RcApiClient {
                     val cRes = consoleDeferred.await()
                     val sRes = servicesDeferred.await()
                     if (cRes.items.isNotEmpty() || sRes.items.isNotEmpty()) {
-                        mergeFbResults(cRes, sRes, "🟢 SL FB Live")
+                        mergeFbResults(cRes, sRes, "🟢 FB Live")
                     } else {
                         if (cRes.error.isNotEmpty()) cRes else sRes
                     }
@@ -1665,7 +1683,7 @@ object RcApiClient {
                     val cRes = consoleDeferred.await()
                     val rRes = rangesDeferred.await()
                     if (cRes.items.isNotEmpty() || rRes.items.isNotEmpty()) {
-                        mergeFbResults(cRes, rRes, "🟢 Arzen FB Live")
+                        mergeFbResults(cRes, rRes, "🟢 FB Live")
                     } else {
                         if (cRes.error.isNotEmpty()) cRes else rRes
                     }
@@ -1894,7 +1912,7 @@ object RcApiClient {
         batchTag: String = "",
         service: String = "ANY (All Services)"
     ): NumberAllocResult = withContext(Dispatchers.IO) {
-        val cleanBase = baseUrl.trimEnd('/')
+        val cleanBase = if (provider == NumberApiProvider.SL_VIRTUAL) normalizeSlBase(baseUrl) else baseUrl.trimEnd('/')
         val cleanKey = apiKey.trim()
         val normalizedTargetRid = targetRid.trim()
             .replace(Regex("^(RCHUB-|RC-)", RegexOption.IGNORE_CASE), "")
@@ -1981,7 +1999,7 @@ object RcApiClient {
         apiKey: String,
         rentalId: String
     ): Boolean = withContext(Dispatchers.IO) {
-        val cleanBase = baseUrl.trimEnd('/')
+        val cleanBase = normalizeSlBase(baseUrl)
         val cleanKey = apiKey.trim()
         val cleanId = rentalId.trim()
         if (cleanBase.isEmpty() || cleanKey.isEmpty() || cleanId.isEmpty()) return@withContext false
@@ -2489,7 +2507,7 @@ object RcApiClient {
         rentalId: String = "",
         onConnCreated: (HttpURLConnection) -> Unit
     ): OtpPollStep {
-        val cleanBase = baseUrl.trimEnd('/')
+        val cleanBase = if (provider == NumberApiProvider.SL_VIRTUAL) normalizeSlBase(baseUrl) else baseUrl.trimEnd('/')
         val cleanKey = apiKey.trim()
         if (cleanBase.isEmpty() || cleanKey.isEmpty()) {
             return OtpPollStep.FatalError("API Key / Base URL missing")

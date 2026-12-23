@@ -40,6 +40,7 @@ import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Campaign
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.Delete
@@ -65,7 +66,7 @@ import androidx.compose.material.icons.filled.ThumbUp
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.filled.VpnLock
-import androidx.compose.material3.AlertDialog
+import com.example.ui.components.RcSafeAlertDialog as AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -114,8 +115,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
+import com.example.ui.components.RcSafeDialog as Dialog
 import androidx.compose.ui.window.DialogProperties
+import coil.compose.AsyncImage
 import com.example.data.AppProxyEngine
 import com.example.data.CountryDialCodeHelper
 import com.example.data.FacebookLanguages
@@ -134,12 +136,18 @@ import android.Manifest
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.widget.MediaController
 import android.widget.Toast
+import android.widget.VideoView
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.ui.viewinterop.AndroidView
+import com.example.data.FirebaseManager
 import androidx.compose.material.icons.filled.AccessibilityNew
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.ContentPaste
@@ -236,7 +244,9 @@ fun RcDialogsHost(
     onWalletLoginOrRegister: (String, String, Boolean, String) -> Unit = { _, _, _, _ -> },
     onWalletLogout: () -> Unit = {},
     onSubmitWithdraw: (String, String, String) -> Unit = { _, _, _ -> },
+    onSyncVaultNow: () -> Unit = {},
     onRefreshLeaderboard: () -> Unit = {},
+    onSelectLeaderboardTab: (String) -> Unit = {},
     onSubmitSupportTicket: (String, String, String, String, String, (Boolean) -> Unit) -> Unit = { _, _, _, _, _, _ -> },
     onClearTicketStatusMsg: () -> Unit = {},
     onPickMusicFiles: () -> Unit = {}
@@ -425,7 +435,8 @@ fun RcDialogsHost(
                 onDismiss = onDismiss,
                 onLoginOrRegister = onWalletLoginOrRegister,
                 onLogout = onWalletLogout,
-                onSubmitWithdraw = onSubmitWithdraw
+                onSubmitWithdraw = onSubmitWithdraw,
+                onSyncVaultNow = onSyncVaultNow
             )
         }
 
@@ -452,6 +463,7 @@ fun RcDialogsHost(
             LeaderboardDialog(
                 state = state,
                 onRefresh = onRefreshLeaderboard,
+                onSelectTab = onSelectLeaderboardTab,
                 onDismiss = onDismiss
             )
         }
@@ -1003,55 +1015,6 @@ private fun ConsoleViewerDialog(
                             )
                         }
                     }
-
-                    // Provider Filter Strip (ALL | STEX | MK | SL | AZ)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        val filters: List<Pair<NumberApiProvider?, String>> = listOf(
-                            null to s.allProviders,
-                            NumberApiProvider.STEX to "STEX",
-                            NumberApiProvider.MK_NETWORK to "MK",
-                            NumberApiProvider.SL_VIRTUAL to "SL",
-                            NumberApiProvider.ARZEN_SMS to "AZ"
-                        )
-                        filters.forEach { (prov, label) ->
-                            val selected = state.consoleProviderFilter == prov
-                            val chipColor = when (prov) {
-                                NumberApiProvider.STEX -> tealAccent
-                                NumberApiProvider.MK_NETWORK -> violetAccent
-                                NumberApiProvider.SL_VIRTUAL -> emeraldAccent
-                                NumberApiProvider.ARZEN_SMS -> cyanAccent
-                                null -> amberAccent
-                            }
-                            Surface(
-                                color = if (selected) chipColor.copy(alpha = 0.24f) else Color(0xFF0D1729),
-                                shape = RoundedCornerShape(10.dp),
-                                border = BorderStroke(
-                                    width = if (selected) 1.3.dp else 0.9.dp,
-                                    color = if (selected) chipColor else Color(0xFF24344F)
-                                ),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .heightIn(min = 48.dp)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .clickable { onSelectProviderFilter(prov) }
-                                    .testTag("console_filter_${prov?.id ?: "all"}")
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Text(
-                                        text = label,
-                                        color = if (selected) Color.White else Color(0xFF94A3B8),
-                                        fontSize = 11.sp,
-                                        fontWeight = if (selected) FontWeight.Black else FontWeight.SemiBold,
-                                        maxLines = 1
-                                    )
-                                }
-                            }
-                        }
-                    }
                 }
 
                 Column(
@@ -1302,7 +1265,7 @@ private fun ConsoleViewerDialog(
                                             item = item,
                                             isSelected = isSelected,
                                             isMaster = (idx == 0),
-                                            showProvider = true,
+                                            showProvider = false,
                                             accentColor = tealAccent,
                                             emeraldAccent = emeraldAccent,
                                             amberAccent = amberAccent,
@@ -1507,7 +1470,7 @@ private fun RangeEntryCard(
     item: TerminalRangeItem,
     isSelected: Boolean,
     isMaster: Boolean = false,
-    showProvider: Boolean = true,
+    showProvider: Boolean = false,
     accentColor: Color,
     emeraldAccent: Color,
     amberAccent: Color,
@@ -1539,13 +1502,7 @@ private fun RangeEntryCard(
         else -> palette.dialogBorder
     }
 
-    val providerBadge = when (item.provider) {
-        NumberApiProvider.MK_NETWORK -> Triple("MK Network", Color(0xFF8B5CF6), Color(0xFF7C3AED))
-        NumberApiProvider.ARZEN_SMS -> Triple("Arzen (RCHUB-)", Color(0xFF3B82F6), Color(0xFF2563EB))
-        NumberApiProvider.SL_VIRTUAL -> Triple("SL", Color(0xFF10B981), Color(0xFF059669))
-        NumberApiProvider.STEX -> Triple("Stex", Color(0xFF14B8A6), Color(0xFF0D9488))
-        null -> null
-    }
+    val providerBadge: Triple<String, Color, Color>? = null
 
     val detectedApp = item.appName.ifEmpty {
         com.example.data.SmsClassificationHelper.detectFbApp(item.messagePreview)
@@ -3889,12 +3846,15 @@ private fun StartupNoticePopupDialog(
                     .border(1.dp, Color(0xFF334155), RoundedCornerShape(12.dp))
                     .padding(14.dp)
             ) {
-                Text(
-                    text = notice.text,
-                    color = Color(0xFFF1F5F9),
-                    fontSize = 14.sp,
-                    lineHeight = 20.sp
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = notice.text,
+                        color = Color(0xFFF1F5F9),
+                        fontSize = 14.sp,
+                        lineHeight = 20.sp
+                    )
+                    NoticeMediaAttachment(notice = notice)
+                }
             }
 
             Spacer(modifier = Modifier.height(14.dp))
@@ -3985,6 +3945,256 @@ private fun NoticeCardRow(notice: NoticeItem) {
             fontSize = 12.5.sp,
             lineHeight = 18.sp
         )
+        NoticeMediaAttachment(notice = notice, modifier = Modifier.padding(top = 8.dp))
+    }
+}
+
+@Composable
+private fun NoticeMediaAttachment(notice: NoticeItem, modifier: Modifier = Modifier) {
+    val cleanUrl = notice.mediaUrl.trim()
+    if (cleanUrl.isEmpty()) return
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val isVideo = notice.mediaType.equals("video", ignoreCase = true) ||
+        notice.type.equals("video", ignoreCase = true)
+    val isFirestoreMedia = cleanUrl.startsWith("firestore://")
+    val firestoreNoticeId = if (isFirestoreMedia) cleanUrl.removePrefix("firestore://").trim() else ""
+
+    var videoFileToPlay by remember(cleanUrl) { mutableStateOf<java.io.File?>(null) }
+    var isLoadingVideo by remember(cleanUrl) { mutableStateOf(false) }
+    var imageBitmap by remember(cleanUrl) { mutableStateOf<Bitmap?>(null) }
+    var isLoadingImage by remember(cleanUrl) { mutableStateOf(isFirestoreMedia && !isVideo) }
+    var showFullImage by remember { mutableStateOf(false) }
+
+    if (isFirestoreMedia && !isVideo) {
+        LaunchedEffect(firestoreNoticeId) {
+            isLoadingImage = true
+            val file = FirebaseManager.fetchNoticeMediaToFile(context, firestoreNoticeId, isVideo = false)
+            imageBitmap = if (file != null) {
+                withContext(Dispatchers.IO) {
+                    try { BitmapFactory.decodeFile(file.absolutePath) } catch (_: Exception) { null }
+                }
+            } else null
+            isLoadingImage = false
+        }
+    }
+
+    if (isVideo) {
+        Button(
+            onClick = {
+                if (isFirestoreMedia) {
+                    if (isLoadingVideo) return@Button
+                    isLoadingVideo = true
+                    scope.launch {
+                        val file = FirebaseManager.fetchNoticeMediaToFile(context, firestoreNoticeId, isVideo = true)
+                        isLoadingVideo = false
+                        if (file != null) {
+                            videoFileToPlay = file
+                        } else {
+                            Toast.makeText(context, "ভিডিও লোড করা যায়নি। আবার চেষ্টা করুন।", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                } else {
+                    try {
+                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(cleanUrl))
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        context.startActivity(intent)
+                    } catch (_: Exception) {
+                        Toast.makeText(context, "ভিডিও লিংক খোলা যায়নি", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            },
+            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
+            shape = RoundedCornerShape(10.dp),
+            modifier = modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .testTag("btn_watch_notice_video_${notice.id}")
+        ) {
+            if (isLoadingVideo) {
+                CircularProgressIndicator(
+                    color = Color.White,
+                    strokeWidth = 2.dp,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "ভিডিও লোড হচ্ছে...",
+                    color = Color.White,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Filled.PlayArrow,
+                    contentDescription = "Watch Video",
+                    tint = Color.White,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = if (isFirestoreMedia) "ভিডিও দেখুন (Play Video)" else "ভিডিও দেখুন (Watch Video)",
+                    color = Color.White,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+    } else if (isFirestoreMedia) {
+        when {
+            isLoadingImage -> {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = modifier
+                        .fillMaxWidth()
+                        .height(140.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(Color(0xFF0F172A))
+                        .border(1.dp, Color(0xFF334155), RoundedCornerShape(10.dp))
+                ) {
+                    CircularProgressIndicator(color = Color(0xFF38BDF8), strokeWidth = 2.dp, modifier = Modifier.size(26.dp))
+                }
+            }
+            imageBitmap != null -> {
+                Image(
+                    bitmap = imageBitmap!!.asImageBitmap(),
+                    contentDescription = "Notice Image",
+                    contentScale = ContentScale.Crop,
+                    modifier = modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 120.dp, max = 260.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .border(1.dp, Color(0xFF334155), RoundedCornerShape(10.dp))
+                        .clickable { showFullImage = true }
+                )
+            }
+            else -> {
+                Text(
+                    text = "⚠️ ছবি লোড করা যায়নি",
+                    color = Color(0xFFFCA5A5),
+                    fontSize = 12.sp,
+                    modifier = modifier
+                )
+            }
+        }
+    } else {
+        AsyncImage(
+            model = cleanUrl,
+            contentDescription = "Notice Image",
+            contentScale = ContentScale.Crop,
+            modifier = modifier
+                .fillMaxWidth()
+                .heightIn(min = 120.dp, max = 260.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .border(1.dp, Color(0xFF334155), RoundedCornerShape(10.dp))
+                .clickable {
+                    try {
+                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(cleanUrl))
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        context.startActivity(intent)
+                    } catch (_: Exception) {}
+                }
+        )
+    }
+
+    if (showFullImage && imageBitmap != null) {
+        Dialog(
+            onDismissRequest = { showFullImage = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color.Black.copy(alpha = 0.94f))
+                    .clickable { showFullImage = false }
+                    .padding(12.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Image(
+                    bitmap = imageBitmap!!.asImageBitmap(),
+                    contentDescription = "Full Notice Image",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                IconButton(
+                    onClick = { showFullImage = false },
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .size(48.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = "Close Image",
+                        tint = Color.White
+                    )
+                }
+            }
+        }
+    }
+
+    videoFileToPlay?.let { file ->
+        Dialog(
+            onDismissRequest = { videoFileToPlay = null },
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color(0xFF090D16))
+                    .border(1.dp, Color(0xFF334155), RoundedCornerShape(14.dp))
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "🎬 Notice Video",
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 14.sp
+                    )
+                    IconButton(
+                        onClick = { videoFileToPlay = null },
+                        modifier = Modifier.size(48.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Close,
+                            contentDescription = "Close Video",
+                            tint = Color(0xFFFCA5A5)
+                        )
+                    }
+                }
+                AndroidView(
+                    factory = { ctx ->
+                        VideoView(ctx).apply {
+                            val mc = MediaController(ctx)
+                            mc.setAnchorView(this)
+                            setMediaController(mc)
+                            setVideoURI(Uri.fromFile(file))
+                            setOnPreparedListener { mp ->
+                                mp.isLooping = false
+                                start()
+                            }
+                            setOnErrorListener { _, _, _ ->
+                                Toast.makeText(ctx, "ভিডিও প্লে করা যায়নি।", Toast.LENGTH_SHORT).show()
+                                true
+                            }
+                        }
+                    },
+                    onRelease = { vv ->
+                        try { vv.stopPlayback() } catch (_: Exception) {}
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(280.dp)
+                )
+            }
+        }
     }
 }
 
@@ -6236,7 +6446,8 @@ private fun UserWalletDialog(
     onDismiss: () -> Unit,
     onLoginOrRegister: (String, String, Boolean, String) -> Unit,
     onLogout: () -> Unit,
-    onSubmitWithdraw: (String, String, String) -> Unit
+    onSubmitWithdraw: (String, String, String) -> Unit,
+    onSyncVaultNow: () -> Unit = {}
 ) {
     val palette = LocalRcPalette.current
     var isSignUpMode by remember { mutableStateOf(false) }
@@ -6520,6 +6731,71 @@ private fun UserWalletDialog(
                                         fontSize = 11.5.sp,
                                         fontWeight = FontWeight.SemiBold
                                     )
+                                }
+                            }
+                        }
+
+                        // Cloud Vault Backup & Restore Status Card
+                        val savedAccountCount = remember(state.savedSheetData) {
+                            state.savedSheetData.lineSequence().count { it.trim().isNotEmpty() }
+                        }
+                        val hasPasswordSaved = state.isRandomPassword || state.savedPassword.trim().isNotEmpty()
+                        Surface(
+                            color = if (palette.isDark) Color(0xFF0F172A) else Color(0xFFF0F9FF),
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(1.dp, Color(0xFF0284C7).copy(alpha = 0.4f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.CloudDone,
+                                    contentDescription = "Cloud Backup",
+                                    tint = Color(0xFF0284C7),
+                                    modifier = Modifier.size(22.dp)
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "Cloud Data Backup",
+                                        color = palette.primaryText,
+                                        fontSize = 12.5.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(
+                                        text = state.vaultSyncStatusText.ifBlank {
+                                            "সেভকৃত: $savedAccountCount টি অ্যাকাউন্ট • পাসওয়ার্ড: ${if (hasPasswordSaved) "Saved" else "None"}"
+                                        },
+                                        color = palette.secondaryText,
+                                        fontSize = 11.sp,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                OutlinedButton(
+                                    onClick = onSyncVaultNow,
+                                    enabled = !state.isVaultSyncing,
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag("wallet_sync_vault_button")
+                                ) {
+                                    if (state.isVaultSyncing) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(16.dp),
+                                            strokeWidth = 2.dp
+                                        )
+                                    } else {
+                                        Text(
+                                            text = "Sync",
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
                                 }
                             }
                         }

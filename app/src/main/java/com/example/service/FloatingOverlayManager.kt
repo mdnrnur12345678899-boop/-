@@ -1,6 +1,7 @@
 package com.example.service
 
 import android.annotation.SuppressLint
+import android.app.PendingIntent
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -13,7 +14,9 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.text.Editable
 import android.text.InputType
+import android.text.TextWatcher
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
@@ -21,25 +24,40 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
+import android.webkit.CookieManager
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import com.example.OtpForegroundService
+import com.example.data.CountryDialCodeHelper
 import com.example.data.DefaultNameBank
+import com.example.data.DeviceIdentityManager
 import com.example.data.TotpHelper
+import com.example.data.Z
+import com.example.data.normalizeLimitedFacebookUrl
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 import java.util.Random
+import java.util.TimeZone
 import kotlin.math.abs
 
 class FloatingOverlayManager(private val context: Context) {
@@ -59,6 +77,14 @@ class FloatingOverlayManager(private val context: Context) {
 
     private val activeBubbles = LinkedHashMap<String, BubbleHolder>()
     private var sheetOverlayView: View? = null
+    private val masterHubController by lazy {
+        FloatingHubComposeController(
+            context = context,
+            windowManager = windowManager,
+            overlayWindowType = ::overlayWindowType,
+            onStateChanged = { syncOverlays() }
+        )
+    }
     private var phoneLockOverlayView: View? = null
     private val activePhoneShields = mutableListOf<View>()
     @Volatile
@@ -99,6 +125,7 @@ class FloatingOverlayManager(private val context: Context) {
         mainHandler.post {
             removeAllBubbles()
             dismissSheetOverlay()
+            dismissMasterHubOverlay()
             removeAllPhoneShieldsSync()
         }
     }
@@ -111,6 +138,11 @@ class FloatingOverlayManager(private val context: Context) {
         if (isAppInForeground || !canDraw) {
             removeAllBubbles()
             dismissSheetOverlay()
+            if (!canDraw) {
+                dismissMasterHubOverlay()
+            } else {
+                hideMasterHubOverlay()
+            }
             return
         }
 
@@ -162,6 +194,14 @@ class FloatingOverlayManager(private val context: Context) {
                 accentColor = proxyAccent,
                 slotIndex = 3,
                 enabled = sp.getBoolean(PREF_BUBBLE_PROXY, false)
+            ),
+            BubbleSpec(
+                key = KEY_MASTER_BUBBLE,
+                badgeText = "RC",
+                label = if (isMasterHubVisible()) "Hide" else "Tools",
+                accentColor = if (isMasterHubVisible()) 0xFF06B6D4.toInt() else 0xFF7C3AED.toInt(),
+                slotIndex = 4,
+                enabled = sp.getBoolean(PREF_BUBBLE_MASTER, false)
             )
         )
         removeBubble(KEY_FIRST_NAME)
@@ -177,7 +217,10 @@ class FloatingOverlayManager(private val context: Context) {
                 if (spec.key == KEY_SHEET) {
                     dismissSheetOverlay()
                 }
-            } else if (spec.enabled && existing != null && (spec.key == KEY_AUTO_LITE || spec.key == KEY_PROXY)) {
+                if (spec.key == KEY_MASTER_BUBBLE) {
+                    dismissMasterHubOverlay()
+                }
+            } else if (spec.enabled && existing != null && (spec.key == KEY_AUTO_LITE || spec.key == KEY_PROXY || spec.key == KEY_MASTER_BUBBLE)) {
                 existing.labelView.text = spec.label
                 (existing.badgeView.background as? GradientDrawable)?.setColor(spec.accentColor)
                 (existing.view.background as? GradientDrawable)?.setStroke(
@@ -186,6 +229,7 @@ class FloatingOverlayManager(private val context: Context) {
                 )
             }
         }
+        refreshMasterHubState()
     }
 
     private fun overlayWindowType(): Int {
@@ -338,6 +382,10 @@ class FloatingOverlayManager(private val context: Context) {
     }
 
     private fun onBubbleTapped(key: String, view: View, params: WindowManager.LayoutParams) {
+        if (key == KEY_MASTER_BUBBLE) {
+            toggleMasterHubOverlay()
+            return
+        }
         if (key == KEY_SHEET) {
             toggleSheetOverlay()
             return
@@ -1350,6 +1398,24 @@ class FloatingOverlayManager(private val context: Context) {
         }
     }
 
+    private fun isMasterHubVisible(): Boolean = masterHubController.isVisible
+
+    private fun hideMasterHubOverlay() {
+        masterHubController.hide()
+    }
+
+    private fun toggleMasterHubOverlay() {
+        masterHubController.toggle()
+    }
+
+    private fun dismissMasterHubOverlay() {
+        masterHubController.destroy()
+    }
+
+    private fun refreshMasterHubState() {
+        // State is driven reactively by MainViewModel inside FloatingHubComposeController.
+    }
+
     private fun dp(value: Int): Int {
         return TypedValue.applyDimension(
             TypedValue.COMPLEX_UNIT_DIP,
@@ -1395,6 +1461,7 @@ class FloatingOverlayManager(private val context: Context) {
         private const val PREF_BUBBLE_NUMBER = "shortcut_bubble_number_v1"
         private const val PREF_BUBBLE_AUTO_LITE = "shortcut_bubble_autolite_v1"
         private const val PREF_BUBBLE_PROXY = "shortcut_bubble_proxy_v1"
+        private const val PREF_BUBBLE_MASTER = "shortcut_bubble_master_v1"
 
         private const val KEY_FIRST_NAME = "firstname"
         private const val KEY_LAST_NAME = "lastname"
@@ -1403,6 +1470,7 @@ class FloatingOverlayManager(private val context: Context) {
         private const val KEY_NUMBER = "number"
         private const val KEY_AUTO_LITE = "autolite"
         private const val KEY_PROXY = "proxy"
+        private const val KEY_MASTER_BUBBLE = "master_hub"
 
         @Volatile
         private var activeInstance: FloatingOverlayManager? = null

@@ -1,6 +1,7 @@
 package com.rc.admin.viewmodel
 
 import android.app.Application
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.rc.admin.apk.AgentApkBuilder
@@ -14,6 +15,7 @@ import com.rc.admin.data.AppSettingsDoc
 import com.rc.admin.data.AppUpdateDoc
 import com.rc.admin.data.BroadcastNoticeDoc
 import com.rc.admin.data.PasswordHasher
+import com.rc.admin.data.VersionControlDoc
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -44,10 +46,13 @@ data class AdminUiState(
     val supportTickets: List<com.rc.admin.data.AdminSupportTicketDoc> = emptyList(),
     val channelSettings: AppSettingsDoc? = null,
     val appUpdate: AppUpdateDoc? = null,
+    val versionControl: VersionControlDoc = VersionControlDoc(),
     val userAppUpdates: Map<String, AppUpdateDoc> = emptyMap(),
     val todayStatsSummary: AdminOtpStatsSummary = AdminOtpStatsSummary(),
     val isLoadingList: Boolean = true,
     val isWorking: Boolean = false,
+    val mediaUploadProgress: Float? = null,
+    val apkPushProgress: Float? = null,
     val isBuildingUpdateApk: Boolean = false,
     val buildingAgentId: String? = null,
     val statusBanner: String? = null,
@@ -68,6 +73,7 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
     private var observeNoticesJob: Job? = null
     private var observeSettingsJob: Job? = null
     private var observeUpdateJob: Job? = null
+    private var observeVersionControlJob: Job? = null
     private var observeUserUpdatesJob: Job? = null
     private var observeTicketsJob: Job? = null
     private var observedUid: String? = null
@@ -83,6 +89,7 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
         observeNoticesJob?.cancel()
         observeSettingsJob?.cancel()
         observeUpdateJob?.cancel()
+        observeVersionControlJob?.cancel()
         observeUserUpdatesJob?.cancel()
         observeTicketsJob?.cancel()
         lastObservedAgentKeys = emptyList()
@@ -206,6 +213,14 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
+        observeVersionControlJob = viewModelScope.launch {
+            repo.observeVersionControl(adminUid).collect { result ->
+                result.onSuccess { doc ->
+                    _uiState.update { it.copy(versionControl = doc) }
+                }
+            }
+        }
+
         observeUserUpdatesJob = viewModelScope.launch {
             repo.observeUserAppUpdates(adminUid).collect { result ->
                 result.onSuccess { mapped ->
@@ -229,6 +244,7 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
         observeNoticesJob?.cancel()
         observeSettingsJob?.cancel()
         observeUpdateJob?.cancel()
+        observeVersionControlJob?.cancel()
         observeUserUpdatesJob?.cancel()
         observeTicketsJob?.cancel()
         observeAgentsJob = null
@@ -238,6 +254,7 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
         observeNoticesJob = null
         observeSettingsJob = null
         observeUpdateJob = null
+        observeVersionControlJob = null
         observeTicketsJob = null
         observeUserUpdatesJob = null
         observedUid = null
@@ -630,16 +647,30 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
         adminUid: String,
         title: String,
         message: String,
+        mediaUrl: String = "",
+        mediaType: String = "none",
+        mediaUri: Uri? = null,
         onComplete: (Boolean, String?) -> Unit
     ) {
         viewModelScope.launch {
-            _uiState.update { it.copy(isWorking = true) }
-            val result = repo.sendBroadcastNotice(adminUid, title, message)
+            _uiState.update { it.copy(isWorking = true, mediaUploadProgress = if (mediaUri != null) 0.02f else null) }
+            val result = repo.sendBroadcastNotice(
+                adminUid = adminUid,
+                title = title,
+                message = message,
+                mediaUrl = mediaUrl,
+                mediaType = mediaType,
+                mediaUri = mediaUri,
+                onProgress = { progress ->
+                    _uiState.update { it.copy(mediaUploadProgress = progress) }
+                }
+            )
             result.fold(
                 onSuccess = {
                     _uiState.update {
                         it.copy(
                             isWorking = false,
+                            mediaUploadProgress = null,
                             statusBanner = "সব ইউজার অ্যাপে লাইভ নোটিশ পাঠানো হয়েছে!",
                             isErrorBanner = false
                         )
@@ -647,7 +678,7 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
                     onComplete(true, null)
                 },
                 onFailure = { err ->
-                    _uiState.update { it.copy(isWorking = false) }
+                    _uiState.update { it.copy(isWorking = false, mediaUploadProgress = null) }
                     onComplete(false, err.localizedMessage ?: "নোটিশ পাঠানো যায়নি।")
                 }
             )
@@ -924,6 +955,106 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun saveVersionControl(
+        adminUid: String,
+        blockOldVersions: Boolean,
+        minSupportedVersionCode: Int,
+        blockMessage: String,
+        onComplete: (Boolean, String?) -> Unit
+    ) {
+        viewModelScope.launch {
+            _uiState.update { it.copy(isWorking = true) }
+            val result = repo.saveVersionControl(
+                adminUid = adminUid,
+                blockOldVersions = blockOldVersions,
+                minSupportedVersionCode = minSupportedVersionCode,
+                blockMessage = blockMessage
+            )
+            result.fold(
+                onSuccess = { saved ->
+                    val statusMsg = if (saved.blockOldVersions) {
+                        "পুরোনো ভার্সন (< v${saved.minSupportedVersionCode}) বন্ধ করা হয়েছে!"
+                    } else {
+                        "পুরোনো ভার্সন ব্লক বন্ধ রাখা হয়েছে (সব ভার্সন চালু)।"
+                    }
+                    _uiState.update {
+                        it.copy(
+                            isWorking = false,
+                            versionControl = saved,
+                            statusBanner = statusMsg,
+                            isErrorBanner = false
+                        )
+                    }
+                    onComplete(true, statusMsg)
+                },
+                onFailure = { err ->
+                    _uiState.update { it.copy(isWorking = false) }
+                    onComplete(false, err.localizedMessage ?: "ভার্সন কন্ট্রোল সেভ করা যায়নি।")
+                }
+            )
+        }
+    }
+
+    fun publishDirectBuiltApkUpdate(
+        adminUid: String,
+        versionCode: Int,
+        versionName: String,
+        notes: String,
+        mandatory: Boolean,
+        targetAgent: AdminAgentDoc? = null,
+        onComplete: (Boolean, String?) -> Unit
+    ) {
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isWorking = true,
+                    apkPushProgress = 0.02f
+                )
+            }
+            val result = repo.publishDirectBuiltApkUpdate(
+                adminUid = adminUid,
+                versionCode = versionCode,
+                versionName = versionName,
+                notes = notes,
+                mandatory = mandatory,
+                targetAgent = targetAgent,
+                onProgress = { progress ->
+                    _uiState.update { it.copy(apkPushProgress = progress) }
+                }
+            )
+            result.fold(
+                onSuccess = { doc ->
+                    val scopeLabel = if (targetAgent != null) {
+                        "\"${targetAgent.agentName}\" এজেন্টের"
+                    } else {
+                        "সব ইউজারদের"
+                    }
+                    _uiState.update {
+                        it.copy(
+                            isWorking = false,
+                            apkPushProgress = null,
+                            appUpdate = doc,
+                            statusBanner = "✅ v${doc.versionName} APK সরাসরি সার্ভার থেকে পুশ করা হয়েছে ($scopeLabel) — কোনো লিংক লাগবে না!",
+                            isErrorBanner = false
+                        )
+                    }
+                    onComplete(true, null)
+                },
+                onFailure = { err ->
+                    _uiState.update {
+                        it.copy(
+                            isWorking = false,
+                            apkPushProgress = null,
+                            statusBanner = "❌ Direct APK Push ব্যর্থ: ${err.localizedMessage ?: "অজানা ত্রুটি"}",
+                            isErrorBanner = true
+                        )
+                    }
+                    onComplete(false, err.localizedMessage ?: "Direct APK Push ব্যর্থ হয়েছে।")
+                }
+            )
+        }
+    }
+
     fun setUserSearchQuery(query: String) {
         _uiState.update { it.copy(userSearchQuery = query) }
     }
@@ -952,6 +1083,37 @@ class AdminViewModel(application: Application) : AndroidViewModel(application) {
                             isErrorBanner = true
                         )
                     }
+                }
+            )
+        }
+    }
+
+    fun resetAgentUserPassword(
+        user: AdminAgentUserDoc,
+        newPassword: String,
+        onComplete: (Boolean, String?) -> Unit
+    ) {
+        viewModelScope.launch {
+            val result = repo.resetAgentUserPassword(user.agentId, user.userUid, newPassword)
+            result.fold(
+                onSuccess = {
+                    _uiState.update {
+                        it.copy(
+                            statusBanner = "\"${user.userName}\" এর পাসওয়ার্ড পরিবর্তন করা হয়েছে।",
+                            isErrorBanner = false
+                        )
+                    }
+                    onComplete(true, null)
+                },
+                onFailure = { err ->
+                    val msg = err.localizedMessage ?: "পাসওয়ার্ড পরিবর্তন করা যায়নি।"
+                    _uiState.update {
+                        it.copy(
+                            statusBanner = msg,
+                            isErrorBanner = true
+                        )
+                    }
+                    onComplete(false, msg)
                 }
             )
         }

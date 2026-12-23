@@ -69,6 +69,8 @@ data class BroadcastNoticeDoc(
     val title: String = "",
     val message: String = "",
     val noticeType: String = "text",
+    val mediaUrl: String = "",
+    val mediaType: String = "none",
     @ServerTimestamp val createdAt: Timestamp? = null
 )
 
@@ -119,8 +121,8 @@ data class AdminSupportTicketDoc(
 data class AppUpdateDoc(
     @DocumentId val id: String = "",
     val adminUid: String = "",
-    val versionCode: Int = 3,
-    val versionName: String = "3.0",
+    val versionCode: Int = 4,
+    val versionName: String = "4.0",
     val apkUrl: String = "",
     val notes: String = "",
     val mandatory: Boolean = false,
@@ -128,6 +130,15 @@ data class AppUpdateDoc(
     val targetAgentName: String = "",
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
+)
+
+@Keep
+@IgnoreExtraProperties
+data class VersionControlDoc(
+    val blockOldVersions: Boolean = false,
+    val minSupportedVersionCode: Int = 4,
+    val blockMessage: String = "আপনার অ্যাপটির পুরোনো ভার্সন বন্ধ করা হয়েছে। অনুগ্রহ করে নতুন ভার্সন (v4.0) আপডেট করুন।",
+    val updatedAtMs: Long = 0L
 )
 
 @Keep

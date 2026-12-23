@@ -49,7 +49,9 @@ object NoticeManager {
                         id = id,
                         timeSec = obj.optLong("time", 0L),
                         type = obj.optString("type", "text"),
-                        text = obj.optString("text", "")
+                        text = obj.optString("text", ""),
+                        mediaUrl = obj.optString("mediaUrl", ""),
+                        mediaType = obj.optString("mediaType", "none")
                     )
                 )
             }
@@ -165,6 +167,8 @@ object NoticeManager {
                     .put("time", n.timeSec)
                     .put("type", n.type)
                     .put("text", n.text)
+                    .put("mediaUrl", n.mediaUrl)
+                    .put("mediaType", n.mediaType)
             )
         }
         sp.edit()

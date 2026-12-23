@@ -64,7 +64,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
+import com.example.ui.components.RcSafeDialog as Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.data.CommunityManager
 import com.example.data.SupportTicketDoc
@@ -84,8 +84,21 @@ private val NeonRose = Color(0xFFF43F5E)
 fun LeaderboardDialog(
     state: MainUiState,
     onRefresh: () -> Unit,
+    onSelectTab: (String) -> Unit = {},
     onDismiss: () -> Unit
 ) {
+    val isYesterday = state.leaderboardTab == "YESTERDAY"
+    val shownEntries = remember(state.leaderboardEntries) {
+        state.leaderboardEntries.take(10)
+    }
+    val totalShownOtps = remember(shownEntries) {
+        shownEntries.sumOf { it.otpCount }
+    }
+    val displayDateKey = state.leaderboardDateKey.ifBlank {
+        if (isYesterday) CommunityManager.getYesterdayBusinessDayKey()
+        else CommunityManager.getBusinessDayKey()
+    }
+
     LaunchedEffect(Unit) {
         onRefresh()
     }
@@ -104,7 +117,7 @@ fun LeaderboardDialog(
             modifier = Modifier
                 .fillMaxWidth(0.94f)
                 .widthIn(max = 480.dp)
-                .heightIn(max = 620.dp)
+                .heightIn(max = 650.dp)
                 .testTag("dialog_leaderboard")
         ) {
             Column(modifier = Modifier.fillMaxWidth()) {
@@ -138,7 +151,7 @@ fun LeaderboardDialog(
                     }
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Today's Top 5 Leaderboard",
+                            text = if (isYesterday) "Yesterday's Report" else "Today's Leaderboard",
                             color = Color.White,
                             fontSize = 15.5.sp,
                             fontWeight = FontWeight.ExtraBold,
@@ -146,7 +159,7 @@ fun LeaderboardDialog(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "আজকে সর্বোচ্চ OTP সংগ্রহকারী সেরা ৫ জন",
+                            text = if (isYesterday) "গতকালের সর্বোচ্চ OTP সংগ্রহকারী সেরা ১০ জন" else "আজকে সর্বোচ্চ OTP সংগ্রহকারী সেরা ১০ জন",
                             color = Color(0xFF93C5FD),
                             fontSize = 11.sp,
                             maxLines = 1,
@@ -179,6 +192,102 @@ fun LeaderboardDialog(
                     }
                 }
 
+                // Segmented Today / Yesterday tabs + date/total summary
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 14.dp, end = 14.dp, top = 12.dp, bottom = 4.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(NeonCardBg)
+                            .border(1.dp, Color(0xFF1E293B), RoundedCornerShape(12.dp))
+                            .padding(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        val todaySelected = !isYesterday
+                        Surface(
+                            onClick = { if (!todaySelected) onSelectTab("TODAY") },
+                            color = if (todaySelected) NeonAmber.copy(alpha = 0.22f) else Color.Transparent,
+                            shape = RoundedCornerShape(10.dp),
+                            border = if (todaySelected) BorderStroke(1.dp, NeonAmber.copy(alpha = 0.75f)) else null,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("leaderboard_tab_today")
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = "আজকের (Today)",
+                                    color = if (todaySelected) NeonAmber else Color(0xFF94A3B8),
+                                    fontSize = 12.sp,
+                                    fontWeight = if (todaySelected) FontWeight.ExtraBold else FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+
+                        Surface(
+                            onClick = { if (todaySelected) onSelectTab("YESTERDAY") },
+                            color = if (isYesterday) NeonCyan.copy(alpha = 0.22f) else Color.Transparent,
+                            shape = RoundedCornerShape(10.dp),
+                            border = if (isYesterday) BorderStroke(1.dp, NeonCyan.copy(alpha = 0.75f)) else null,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                                .testTag("leaderboard_tab_yesterday")
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = "গতকালের (Yesterday)",
+                                    color = if (isYesterday) NeonCyan else Color(0xFF94A3B8),
+                                    fontSize = 12.sp,
+                                    fontWeight = if (isYesterday) FontWeight.ExtraBold else FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Surface(
+                            color = NeonCardBg,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, Color(0xFF1E293B))
+                        ) {
+                            Text(
+                                text = "UTC Date: $displayDateKey",
+                                color = Color(0xFFCBD5E1),
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                        Surface(
+                            color = NeonGreen.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, NeonGreen.copy(alpha = 0.45f))
+                        ) {
+                            Text(
+                                text = "মোট (Top ${shownEntries.size}): $totalShownOtps OTP",
+                                color = NeonGreen,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                }
+
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -198,9 +307,12 @@ fun LeaderboardDialog(
                                     horizontalAlignment = Alignment.CenterHorizontally,
                                     verticalArrangement = Arrangement.spacedBy(10.dp)
                                 ) {
-                                    CircularProgressIndicator(color = NeonAmber, strokeWidth = 3.dp)
+                                    CircularProgressIndicator(
+                                        color = if (isYesterday) NeonCyan else NeonAmber,
+                                        strokeWidth = 3.dp
+                                    )
                                     Text(
-                                        text = "লিডারবোর্ড লোড হচ্ছে...",
+                                        text = if (isYesterday) "গতকালের রিপোর্ট লোড হচ্ছে..." else "লিডারবোর্ড লোড হচ্ছে...",
                                         color = Color(0xFFCBD5E1),
                                         fontSize = 12.sp
                                     )
@@ -225,7 +337,7 @@ fun LeaderboardDialog(
                             }
                         }
 
-                        state.leaderboardEntries.isEmpty() -> {
+                        shownEntries.isEmpty() -> {
                             Surface(
                                 color = NeonCardBg,
                                 shape = RoundedCornerShape(14.dp),
@@ -239,24 +351,34 @@ fun LeaderboardDialog(
                                     horizontalAlignment = Alignment.CenterHorizontally,
                                     verticalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    Text("🏆", fontSize = 30.sp)
+                                    Text(if (isYesterday) "📅" else "🏆", fontSize = 30.sp)
                                     Text(
-                                        text = "আজকে এখনো কোনো OTP রেকর্ড হয়নি",
+                                        text = if (isYesterday) {
+                                            "গতকাল ($displayDateKey) কোনো OTP রেকর্ড হয়নি"
+                                        } else {
+                                            "আজকে এখনো কোনো OTP রেকর্ড হয়নি"
+                                        },
                                         color = Color.White,
                                         fontSize = 13.sp,
-                                        fontWeight = FontWeight.Bold
+                                        fontWeight = FontWeight.Bold,
+                                        textAlign = TextAlign.Center
                                     )
                                     Text(
-                                        text = "OTP পেলেই আপনার নাম টপ ৫-এ উঠে যাবে!",
+                                        text = if (isYesterday) {
+                                            "গতকালের UTC দিনের কোনো লিডারবোর্ড ডেটা পাওয়া যায়নি।"
+                                        } else {
+                                            "OTP পেলেই আপনার নাম টপ ১০-এ উঠে যাবে!"
+                                        },
                                         color = Color(0xFF94A3B8),
-                                        fontSize = 11.sp
+                                        fontSize = 11.sp,
+                                        textAlign = TextAlign.Center
                                     )
                                 }
                             }
                         }
 
                         else -> {
-                            state.leaderboardEntries.take(5).forEachIndexed { idx, entry ->
+                            shownEntries.forEachIndexed { idx, entry ->
                                 val rank = idx + 1
                                 val rankColor = when (rank) {
                                     1 -> Color(0xFFFBBF24) // Gold
@@ -340,7 +462,7 @@ fun LeaderboardDialog(
                     }
 
                     Text(
-                        text = "Daily reset at 00:00 UTC (UTC+0)",
+                        text = "Daily reset at 00:00 UTC (UTC+0) • Showing $displayDateKey",
                         color = Color(0xFF64748B),
                         fontSize = 10.5.sp,
                         textAlign = TextAlign.Center,

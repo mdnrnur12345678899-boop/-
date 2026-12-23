@@ -372,7 +372,7 @@ object AgentApkBuilder {
     suspend fun buildUniversalUpdateApk(
         context: Context,
         adminUid: String,
-        versionName: String = "3.0"
+        versionName: String = "4.0"
     ): Result<BuiltAgentApk> = withContext(Dispatchers.IO) {
         var tempBaseFile: File? = null
         try {

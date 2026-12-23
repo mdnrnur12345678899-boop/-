@@ -1,7 +1,16 @@
 package com.rc.admin.ui
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -21,9 +30,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Campaign
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -33,6 +45,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -44,19 +57,29 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 import com.rc.admin.data.AdminAgentDoc
 import com.rc.admin.data.AdminAgentUserDoc
 import com.rc.admin.data.AppSettingsDoc
@@ -74,19 +97,120 @@ import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 
+private fun normalizeAnyUrl(raw: String): String {
+    val clean = raw.trim()
+    if (clean.isEmpty()) return ""
+    val lower = clean.lowercase()
+    return when {
+        lower.startsWith("https://") || lower.startsWith("http://") -> clean
+        clean.startsWith("@") -> "https://t.me/${clean.removePrefix("@").trim()}"
+        lower.startsWith("t.me/") || lower.startsWith("telegram.me/") || lower.startsWith("www.") -> "https://$clean"
+        clean.contains(".") && !clean.contains(" ") -> "https://$clean"
+        else -> clean
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun BroadcastNoticesSheet(
     notices: List<BroadcastNoticeDoc>,
     isWorking: Boolean,
+    uploadProgress: Float? = null,
     onDismiss: () -> Unit,
-    onSendNotice: (title: String, message: String, onDone: (Boolean, String?) -> Unit) -> Unit,
+    onSendNotice: (title: String, message: String, mediaUrl: String, mediaType: String, mediaUri: Uri?, onDone: (Boolean, String?) -> Unit) -> Unit,
     onDeleteNotice: (String) -> Unit
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var title by remember { mutableStateOf("") }
     var message by remember { mutableStateOf("") }
+    var mediaType by remember { mutableStateOf("none") }
+    var mediaUrl by remember { mutableStateOf("") }
+    var selectedMediaUri by remember { mutableStateOf<Uri?>(null) }
+    var selectedMediaLabel by remember { mutableStateOf("") }
+    var selectedPreviewBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var isPreparingMedia by remember { mutableStateOf(false) }
+    var useLinkMode by remember { mutableStateOf(false) }
     var errorText by remember { mutableStateOf<String?>(null) }
+
+    fun queryUriMeta(uri: Uri): String {
+        var name = ""
+        var size = -1L
+        try {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val nameIdx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val sizeIdx = c.getColumnIndex(OpenableColumns.SIZE)
+                    if (nameIdx >= 0) name = c.getString(nameIdx).orEmpty()
+                    if (sizeIdx >= 0) size = c.getLong(sizeIdx)
+                }
+            }
+        } catch (_: Exception) {}
+        val sizeText = if (size > 0L) {
+            val mb = size.toDouble() / (1024.0 * 1024.0)
+            if (mb >= 1.0) String.format(Locale.US, "%.1f MB", mb)
+            else String.format(Locale.US, "%.0f KB", (size.toDouble() / 1024.0).coerceAtLeast(1.0))
+        } else ""
+        return listOf(name.ifBlank { "Selected File" }, sizeText).filter { it.isNotBlank() }.joinToString(" • ")
+    }
+
+    val mediaPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            val pickedMeta = queryUriMeta(uri)
+            val isVid = mediaType == "video"
+            isPreparingMedia = true
+            errorText = null
+            useLinkMode = false
+            mediaUrl = ""
+            scope.launch {
+                val cachedRes = withContext(Dispatchers.IO) {
+                    try {
+                        val ext = if (isVid) "mp4" else "jpg"
+                        val cacheFile = File(context.cacheDir, "pending_notice_media_${System.currentTimeMillis()}.$ext")
+                        context.contentResolver.openInputStream(uri)?.use { input ->
+                            cacheFile.outputStream().use { output ->
+                                input.copyTo(output, bufferSize = 32 * 1024)
+                            }
+                        }
+                        if (cacheFile.exists() && cacheFile.length() > 0L) {
+                            val bmp = if (!isVid) {
+                                try {
+                                    val opts = BitmapFactory.Options().apply { inSampleSize = 2 }
+                                    BitmapFactory.decodeFile(cacheFile.absolutePath, opts)
+                                } catch (_: Exception) { null }
+                            } else null
+                            Result.success(cacheFile to bmp)
+                        } else {
+                            Result.failure(IllegalStateException("ফাইলটি কপি করা যায়নি। আবার নির্বাচন করুন।"))
+                        }
+                    } catch (e: Exception) {
+                        Result.failure(e)
+                    }
+                }
+                isPreparingMedia = false
+                cachedRes.fold(
+                    onSuccess = { (file, bmp) ->
+                        selectedMediaUri = Uri.fromFile(file)
+                        val mb = file.length().toDouble() / (1024.0 * 1024.0)
+                        val realSize = if (mb >= 1.0) String.format(Locale.US, "%.1f MB", mb)
+                        else String.format(Locale.US, "%.0f KB", (file.length().toDouble() / 1024.0).coerceAtLeast(1.0))
+                        val baseName = pickedMeta.substringBefore(" • ").ifBlank { file.name }
+                        selectedMediaLabel = "$baseName • $realSize"
+                        selectedPreviewBitmap = bmp
+                        errorText = null
+                    },
+                    onFailure = { err ->
+                        selectedMediaUri = null
+                        selectedPreviewBitmap = null
+                        errorText = err.localizedMessage ?: "ফাইলটি পড়া যায়নি।"
+                    }
+                )
+            }
+        }
+    }
 
     val fieldColors = OutlinedTextFieldDefaults.colors(
         focusedBorderColor = AdminAmber,
@@ -180,6 +304,200 @@ fun BroadcastNoticesSheet(
                 colors = fieldColors
             )
 
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                listOf(
+                    "none" to "Text",
+                    "image" to "Image",
+                    "video" to "Video"
+                ).forEach { (typeKey, label) ->
+                    val selected = mediaType == typeKey
+                    Surface(
+                        color = if (selected) AdminAmber.copy(alpha = 0.22f) else AdminSurfaceElevated.copy(alpha = 0.5f),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, if (selected) AdminAmber else Color(0xFF334155)),
+                        onClick = {
+                            if (mediaType != typeKey) {
+                                mediaType = typeKey
+                                selectedMediaUri = null
+                                selectedMediaLabel = ""
+                                selectedPreviewBitmap = null
+                                mediaUrl = ""
+                                useLinkMode = false
+                                errorText = null
+                            }
+                        },
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("notice_type_$typeKey")
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Text(
+                                text = label,
+                                color = if (selected) AdminAmber else Color.White,
+                                fontSize = 12.5.sp,
+                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (mediaType == "image" || mediaType == "video") {
+                val isVideoMode = mediaType == "video"
+                OutlinedButton(
+                    onClick = {
+                        val visualType = if (isVideoMode) {
+                            ActivityResultContracts.PickVisualMedia.VideoOnly
+                        } else {
+                            ActivityResultContracts.PickVisualMedia.ImageOnly
+                        }
+                        mediaPickerLauncher.launch(PickVisualMediaRequest(visualType))
+                    },
+                    enabled = !isWorking,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.2.dp, AdminCyan),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 50.dp)
+                        .testTag(if (isVideoMode) "pick_notice_video_button" else "pick_notice_image_button")
+                ) {
+                    Icon(
+                        imageVector = if (isVideoMode) Icons.Filled.Videocam else Icons.Filled.Image,
+                        contentDescription = if (isVideoMode) "Pick Video" else "Pick Image",
+                        tint = AdminCyan,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = when {
+                            isPreparingMedia -> "ফাইল প্রস্তুত হচ্ছে..."
+                            isVideoMode -> "ডিভাইস থেকে ভিডিও নিন"
+                            else -> "ডিভাইস থেকে ছবি নিন"
+                        },
+                        color = AdminCyan,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
+                if (selectedMediaUri != null) {
+                    Surface(
+                        color = AdminSurfaceElevated.copy(alpha = 0.7f),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, AdminEmerald.copy(alpha = 0.65f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = (if (isVideoMode) "🎬 " else "🖼️ ") + selectedMediaLabel.ifBlank { "Selected" },
+                                    color = AdminEmerald,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                IconButton(
+                                    onClick = {
+                                        selectedMediaUri = null
+                                        selectedMediaLabel = ""
+                                        selectedPreviewBitmap = null
+                                    },
+                                    modifier = Modifier.size(48.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Close,
+                                        contentDescription = "Clear Media",
+                                        tint = AdminRed
+                                    )
+                                }
+                            }
+                            if (!isVideoMode && selectedPreviewBitmap != null) {
+                                Image(
+                                    bitmap = selectedPreviewBitmap!!.asImageBitmap(),
+                                    contentDescription = "Selected Notice Preview",
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(150.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (selectedMediaUri == null) {
+                    TextButton(
+                        onClick = { useLinkMode = !useLinkMode },
+                        modifier = Modifier.align(Alignment.End)
+                    ) {
+                        Text(
+                            text = if (useLinkMode) "লিংক অপশন লুকান" else "অথবা URL লিংক ব্যবহার করুন",
+                            color = AdminTextMuted,
+                            fontSize = 11.5.sp
+                        )
+                    }
+                    if (useLinkMode) {
+                        OutlinedTextField(
+                            value = mediaUrl,
+                            onValueChange = {
+                                mediaUrl = it
+                                errorText = null
+                            },
+                            label = {
+                                Text(if (isVideoMode) "Video URL (ঐচ্ছিক)" else "Image URL (ঐচ্ছিক)")
+                            },
+                            placeholder = {
+                                Text(if (isVideoMode) "https://youtu.be/... বা .mp4 লিংক" else "https://.../photo.jpg")
+                            },
+                            singleLine = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("broadcast_notice_media_url_input"),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = fieldColors
+                        )
+                    }
+                }
+            }
+
+            if (isWorking && uploadProgress != null) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    val pct = (uploadProgress * 100).toInt().coerceIn(0, 100)
+                    Text(
+                        text = "আপলোড হচ্ছে... $pct%",
+                        color = AdminCyan,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    LinearProgressIndicator(
+                        progress = { uploadProgress.coerceIn(0f, 1f) },
+                        color = AdminCyan,
+                        trackColor = Color(0xFF1E293B),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                    )
+                }
+            }
+
             if (!errorText.isNullOrBlank()) {
                 Text(
                     text = errorText!!,
@@ -190,15 +508,34 @@ fun BroadcastNoticesSheet(
 
             Button(
                 onClick = {
+                    val pickedUri = if (mediaType == "none") null else selectedMediaUri
+                    val cleanMediaUrl = if (mediaType == "none" || pickedUri != null) "" else normalizeAnyUrl(mediaUrl)
                     val cleanMsg = message.trim()
-                    if (cleanMsg.isEmpty()) {
+                    if (mediaType != "none" && pickedUri == null && cleanMediaUrl.isEmpty()) {
+                        errorText = if (mediaType == "image") {
+                            "অনুগ্রহ করে ডিভাইস থেকে একটি ছবি নির্বাচন করুন (অথবা লিংক দিন)।"
+                        } else {
+                            "অনুগ্রহ করে ডিভাইস থেকে একটি ভিডিও নির্বাচন করুন (অথবা লিংক দিন)।"
+                        }
+                        return@Button
+                    }
+                    if (cleanMsg.isEmpty() && mediaType == "none") {
                         errorText = "অনুগ্রহ করে নোটিশ বার্তা লিখুন।"
                         return@Button
                     }
-                    onSendNotice(title.trim(), cleanMsg) { ok, err ->
+                    val finalMsg = cleanMsg.ifEmpty {
+                        if (mediaType == "image") "📷 ছবি নোটিশ" else "🎬 ভিডিও নোটিশ"
+                    }
+                    onSendNotice(title.trim(), finalMsg, cleanMediaUrl, mediaType, pickedUri) { ok, err ->
                         if (ok) {
                             title = ""
                             message = ""
+                            mediaUrl = ""
+                            mediaType = "none"
+                            selectedMediaUri = null
+                            selectedMediaLabel = ""
+                            selectedPreviewBitmap = null
+                            useLinkMode = false
                         } else {
                             errorText = err ?: "নোটিশ পাঠানো যায়নি।"
                         }
@@ -293,6 +630,24 @@ fun BroadcastNoticesSheet(
                                         fontSize = 12.5.sp,
                                         lineHeight = 18.sp
                                     )
+                                    if (item.mediaUrl.isNotBlank()) {
+                                        val isVid = item.mediaType.equals("video", ignoreCase = true) ||
+                                            item.noticeType.equals("video", ignoreCase = true)
+                                        val isDirect = item.mediaUrl.startsWith("firestore://")
+                                        val mediaLabel = when {
+                                            isVid && isDirect -> "🎬 Direct Video (Device Upload)"
+                                            isDirect -> "🖼️ Direct Image (Device Upload)"
+                                            isVid -> "🎬 Video: ${item.mediaUrl}"
+                                            else -> "🖼️ Image: ${item.mediaUrl}"
+                                        }
+                                        Text(
+                                            text = mediaLabel,
+                                            color = AdminCyan,
+                                            fontSize = 11.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                     val tsMs = (item.createdAt?.seconds?.times(1000L))
                                         ?: item.noticeSeqId
                                     if (tsMs > 0L) {
@@ -481,31 +836,10 @@ fun GlobalChannelSettingsDialog(
         confirmButton = {
             Button(
                 onClick = {
-                    val cleanUrl = url.trim()
-                    val cleanTut = tutorialUrl.trim()
-                    val cleanNews = newsUrl.trim()
-                    if (enabled &&
-                        !cleanUrl.startsWith("https://", ignoreCase = true) &&
-                        !cleanUrl.startsWith("http://", ignoreCase = true)
-                    ) {
-                        errorText = "চ্যানেল লিংক অবশ্যই https:// বা http:// দিয়ে শুরু হতে হবে।"
-                        return@Button
-                    }
-                    if (cleanTut.isNotEmpty() &&
-                        !cleanTut.startsWith("https://", ignoreCase = true) &&
-                        !cleanTut.startsWith("http://", ignoreCase = true)
-                    ) {
-                        errorText = "টিউটোরিয়াল ভিডিও লিংক অবশ্যই https:// বা http:// দিয়ে শুরু হতে হবে।"
-                        return@Button
-                    }
-                    if (cleanNews.isNotEmpty() &&
-                        !cleanNews.startsWith("https://", ignoreCase = true) &&
-                        !cleanNews.startsWith("http://", ignoreCase = true)
-                    ) {
-                        errorText = "RC News চ্যানেল লিংক অবশ্যই https:// বা http:// দিয়ে শুরু হতে হবে।"
-                        return@Button
-                    }
-                    onSave(enabled, if (enabled) cleanUrl else "", cleanTut, cleanNews) { ok, err ->
+                    val cleanUrl = if (enabled) normalizeAnyUrl(url) else ""
+                    val cleanTut = normalizeAnyUrl(tutorialUrl)
+                    val cleanNews = normalizeAnyUrl(newsUrl)
+                    onSave(enabled, cleanUrl, cleanTut, cleanNews) { ok, err ->
                         if (ok) {
                             onDismiss()
                         } else {

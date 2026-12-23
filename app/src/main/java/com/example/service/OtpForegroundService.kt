@@ -111,7 +111,10 @@ class OtpForegroundService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
+        appInForegroundFlag = false
         BackgroundPollingEngine.ensureNoticesPolling(this)
+        floatingOverlayManager?.setAppInForeground(false)
+        floatingOverlayManager?.syncOverlays()
         super.onTaskRemoved(rootIntent)
     }
 

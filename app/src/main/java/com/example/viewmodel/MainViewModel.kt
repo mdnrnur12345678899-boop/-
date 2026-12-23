@@ -38,6 +38,7 @@ import com.example.data.RcApiClient
 import com.example.data.TerminalRangeItem
 import com.example.data.TotpHelper
 import com.example.data.UpdateDownloadState
+import com.example.data.UserVaultManager
 import com.example.data.UserWalletManager
 import com.example.data.Z
 import com.example.data.copyToClipboard
@@ -236,10 +237,16 @@ data class MainUiState(
     // Firebase App Control & Multiple Base URLs
     val isAppEnabled: Boolean = true,
     val offNoticeMessage: String = FirebaseConfig.DEFAULT_OFF_NOTICE,
+    val isVersionBlocked: Boolean = false,
+    val versionBlockMessage: String = "আপনার অ্যাপটির পুরোনো ভার্সন বন্ধ করা হয়েছে। অনুগ্রহ করে নতুন ভার্সন আপডেট করুন।",
+    val isVaultSyncing: Boolean = false,
+    val vaultSyncStatusText: String = "",
     val telegramChannelUrl: String = FirebaseConfig.DEFAULT_TELEGRAM_URL,
     val tutorialVideoUrl: String = "",
     val newsChannelUrl: String = "",
     val leaderboardEntries: List<com.example.data.LeaderboardEntry> = emptyList(),
+    val leaderboardTab: String = "TODAY",
+    val leaderboardDateKey: String = "",
     val isLeaderboardLoading: Boolean = false,
     val leaderboardError: String = "",
     val myTickets: List<com.example.data.SupportTicketDoc> = emptyList(),
@@ -281,6 +288,7 @@ data class MainUiState(
     val showBubbleNumber: Boolean = false,
     val showBubbleAutoLite: Boolean = false,
     val showBubbleProxy: Boolean = false,
+    val showBubbleMaster: Boolean = false,
     val sheetEditorRows: List<List<String>> = emptyList()
 ) {
     fun isPanelActive(provider: com.example.data.NumberApiProvider): Boolean {
@@ -405,6 +413,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var appUpdateObserverJob: Job? = null
     private var observedAppUpdateKey: String = ""
     private var appUpdateDownloadJob: Job? = null
+    private var versionControlObserverJob: Job? = null
+    private var observedVersionControlKey: String = ""
+    private var vaultSyncJob: Job? = null
+    private var vaultAutoSyncJob: Job? = null
+    private var lastInitialVaultSyncedUid: String = ""
     private var broadcastNoticesJob: Job? = null
     private var walletProfileJob: Job? = null
     private var walletHistoryJob: Job? = null
@@ -499,6 +512,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     showBubbleNumber = false,
                     showBubbleAutoLite = fullInitial.showBubbleAutoLite,
                     showBubbleProxy = fullInitial.showBubbleProxy,
+                    showBubbleMaster = fullInitial.showBubbleMaster,
                     isInitialPrefsLoaded = true
                 )
             }
@@ -698,6 +712,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun loadRemainingInitialState(base: MainUiState): MainUiState {
         val savedUa = sp.getString("custom_user_agent", "") ?: ""
         val cachedStatus = FirebaseManager.getCachedAppControlStatus(appContext)
+        val cachedVc = FirebaseManager.getCachedVersionControlStatus(appContext)
+        val cachedVcBlocked = cachedVc.blockOldVersions &&
+            BuildConfig.VERSION_CODE < cachedVc.minSupportedVersionCode
         val useRealDevice = sp.getBoolean(KEY_USE_REAL_DEVICE_IDENTITY, true)
         val cookieMode = if ((sp.getString(KEY_COOKIE_CAPTURE_MODE, "S") ?: "S").equals("B", ignoreCase = true)) {
             "B"
@@ -725,6 +742,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             currentUserAgent = savedUa,
             isAppEnabled = cachedStatus.isEnabled,
             offNoticeMessage = cachedStatus.noticeMessage,
+            isVersionBlocked = cachedVcBlocked,
+            versionBlockMessage = cachedVc.blockMessage,
             telegramChannelUrl = cachedStatus.telegramUrl,
 
             currentDeviceId = initialDevice.deviceId,
@@ -739,7 +758,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             showBubbleSheet = sp.getBoolean(KEY_BUBBLE_SHEET, false),
             showBubbleNumber = false,
             showBubbleAutoLite = sp.getBoolean(KEY_BUBBLE_AUTO_LITE, false),
-            showBubbleProxy = sp.getBoolean(KEY_BUBBLE_PROXY, false)
+            showBubbleProxy = sp.getBoolean(KEY_BUBBLE_PROXY, false),
+            showBubbleMaster = sp.getBoolean(KEY_BUBBLE_MASTER, false)
         )
     }
 
@@ -1477,7 +1497,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun onAutoPageBridgeDone(finalUrl: String) {
         if (!_uiState.value.isAutoPageFlowActive) return
         stopAutoPageFlow(showStoppedToast = false)
-        showToast("✅ পেজ তৈরি হয়েছে!")
+        _webCommands.tryEmit(WebCommand.ReloadMain)
+        showToast("✅ পেজ তৈরি হয়েছে! Main page রিফ্রেশ হচ্ছে...")
     }
 
     private fun startAutoPageHeartbeat() {
@@ -2006,6 +2027,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val adminUid = if (lock.isLocked && lock.adminUid.isNotBlank()) lock.adminUid else targetAdminUid.trim()
         if (adminUid.isNotBlank() || agentId.isNotBlank()) {
             startAppUpdateObserver(adminUid)
+            startVersionControlObserver(agentId, adminUid)
             startCommunityObservers(adminUid)
         }
         if (agentId.isBlank()) {
@@ -2223,12 +2245,167 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun startVersionControlObserver(agentId: String, adminUid: String) {
+        val cleanAgent = agentId.trim()
+        val cleanAdmin = adminUid.trim()
+        if (cleanAgent.isEmpty() && cleanAdmin.isEmpty()) return
+        val nextKey = "$cleanAgent|$cleanAdmin"
+        if (versionControlObserverJob?.isActive == true && observedVersionControlKey == nextKey) return
+        observedVersionControlKey = nextKey
+        versionControlObserverJob?.cancel()
+        versionControlObserverJob = viewModelScope.launch {
+            try {
+                FirebaseManager.observeVersionControl(appContext, cleanAgent, cleanAdmin).collect { vc ->
+                    val blocked = vc.blockOldVersions &&
+                        BuildConfig.VERSION_CODE < vc.minSupportedVersionCode
+                    _uiState.update {
+                        it.copy(
+                            isVersionBlocked = blocked,
+                            versionBlockMessage = vc.blockMessage
+                        )
+                    }
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Throwable) {}
+        }
+    }
+
+    private fun reloadRestoredUserPrefsIntoState() {
+        val passCfg = PasswordHelper.readConfig(sp)
+        val restoredSheet = sp.getString(KEY_SAVED_SHEET, "") ?: ""
+        val restoredNames = sp.getString(KEY_CUSTOM_NAMES_LIST, "") ?: ""
+        val restoredMail = sp.getString(KEY_SAVED_MAIL_MOD_LIST, "") ?: ""
+        val restoredDongvan = sp.getString(KEY_DONGVAN_API_KEY, "") ?: ""
+        val restored2Fa = sp.getString(KEY_LAST_2FA_SECRET, "") ?: ""
+        val restoredRange = sp.getString(KEY_PERSISTENT_RANGE, "") ?: ""
+        val restoredRid = sp.getString(KEY_SELECTED_RANGE, "") ?: ""
+        val restoredLocale = sp.getString(KEY_FB_LOCALE, "en_US") ?: "en_US"
+        val restoredAutoLang = sp.getBoolean(KEY_AUTO_LANGUAGE_ENABLED, false)
+        val restoredGender = (sp.getString(KEY_AUTO_CREATE_GENDER, "male") ?: "male")
+            .lowercase().let { if (it == "female") "female" else "male" }
+        val restoredSheetMode = sp.getInt(KEY_SHEET_MODE, 1)
+        val restoredCookieMode = if ((sp.getString(KEY_COOKIE_CAPTURE_MODE, "S") ?: "S").equals("B", ignoreCase = true)) "B" else "S"
+        val restoredUseRealDevice = sp.getBoolean(KEY_USE_REAL_DEVICE_IDENTITY, true)
+        val restoredCheckEnabled = sp.getBoolean(KEY_CHECK_VERIFICATION, true)
+        val restoredConcurrency = sp.getInt(KEY_CHECK_CONCURRENCY, 1).coerceIn(1, 3)
+        val restoredSpeed = sp.getFloat(KEY_SPEED_MULTIPLIER, 2.0f)
+        val restoredStatuses = loadUidCheckStatuses()
+
+        _uiState.update { cur ->
+            cur.copy(
+                savedPassword = passCfg.manualPassword,
+                isRandomPassword = passCfg.isRandomPassword,
+                usePasswordDate = passCfg.useDateSuffix,
+                passwordDateSuffix = passCfg.dateSuffix,
+                activeSessionPassword = passCfg.activeSessionPassword,
+                savedSheetData = restoredSheet,
+                uidCheckStatuses = restoredStatuses,
+                customNamesList = restoredNames,
+                mailModList = restoredMail,
+                dongVanApiKey = restoredDongvan,
+                last2FaSecret = restored2Fa,
+                rangeInput = restoredRange,
+                selectedRid = restoredRid,
+                fbLocale = restoredLocale,
+                isAutoLanguageEnabled = restoredAutoLang,
+                autoCreateGender = restoredGender,
+                sheetModeType = restoredSheetMode,
+                cookieCaptureMode = restoredCookieMode,
+                useRealDeviceIdentity = restoredUseRealDevice,
+                isCheckEnabled = restoredCheckEnabled,
+                checkConcurrency = restoredConcurrency,
+                speedMultiplier = restoredSpeed
+            )
+        }
+    }
+
+    private fun syncUserVaultInternal(
+        agentId: String,
+        userUid: String,
+        isFreshLogin: Boolean,
+        showFeedbackToast: Boolean
+    ) {
+        val cleanAgent = agentId.trim()
+        val cleanUid = userUid.trim()
+        if (cleanAgent.isEmpty() || cleanUid.isEmpty()) return
+        vaultSyncJob?.cancel()
+        vaultSyncJob = viewModelScope.launch {
+            _uiState.update { it.copy(isVaultSyncing = true) }
+            val result = UserVaultManager.syncOnSessionActive(
+                context = appContext,
+                agentId = cleanAgent,
+                userUid = cleanUid,
+                isFreshLogin = isFreshLogin
+            )
+            result.onSuccess { outcome ->
+                if (outcome.restoredFromCloud) {
+                    reloadRestoredUserPrefsIntoState()
+                }
+                _uiState.update {
+                    it.copy(
+                        isVaultSyncing = false,
+                        vaultSyncStatusText = outcome.message
+                    )
+                }
+                if (showFeedbackToast && outcome.restoredFromCloud) {
+                    showToast(outcome.message)
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        isVaultSyncing = false,
+                        vaultSyncStatusText = "⚠️ সিঙ্ক ব্যর্থ: ${err.message ?: "নেটওয়ার্ক সমস্যা"}"
+                    )
+                }
+            }
+        }
+    }
+
+    private fun scheduleVaultBackup() {
+        val cur = _uiState.value
+        val agentId = cur.agentId.trim()
+        val userUid = cur.walletUserUid.trim()
+        if (agentId.isEmpty() || userUid.isEmpty()) return
+        vaultAutoSyncJob?.cancel()
+        vaultAutoSyncJob = viewModelScope.launch {
+            delay(1_200L)
+            val result = UserVaultManager.uploadLocalSnapshot(appContext, agentId, userUid)
+            result.onSuccess { outcome ->
+                _uiState.update { it.copy(vaultSyncStatusText = outcome.message) }
+            }
+        }
+    }
+
+    fun syncVaultNow() {
+        val cur = _uiState.value
+        val agentId = cur.agentId.trim()
+        val userUid = cur.walletUserUid.trim()
+        if (agentId.isEmpty() || userUid.isEmpty()) {
+            showToast("⚠️ আগে ওয়ালেট অ্যাকাউন্টে লগইন করুন!")
+            return
+        }
+        syncUserVaultInternal(
+            agentId = agentId,
+            userUid = userUid,
+            isFreshLogin = false,
+            showFeedbackToast = true
+        )
+    }
+
     fun stopAgentLockObserver() {
         agentLockObserverJob?.cancel()
         agentLockObserverJob = null
         appUpdateObserverJob?.cancel()
         appUpdateObserverJob = null
         observedAppUpdateKey = ""
+        versionControlObserverJob?.cancel()
+        versionControlObserverJob = null
+        observedVersionControlKey = ""
+        vaultSyncJob?.cancel()
+        vaultSyncJob = null
+        vaultAutoSyncJob?.cancel()
+        vaultAutoSyncJob = null
     }
 
     fun ensureWalletObservers(
@@ -2297,6 +2474,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         startAppUpdateObserver(_uiState.value.adminUid, savedUid)
+        if (lastInitialVaultSyncedUid != savedUid) {
+            lastInitialVaultSyncedUid = savedUid
+            syncUserVaultInternal(
+                agentId = cleanAgentId,
+                userUid = savedUid,
+                isFreshLogin = false,
+                showFeedbackToast = false
+            )
+        }
         if (forceRefresh) {
             viewModelScope.launch {
                 val freshMin = com.example.data.UserWalletManager.fetchMinWithdrawOnce(appContext, cleanAgentId)
@@ -2390,24 +2576,46 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun loadLeaderboardTop5() {
+    fun loadLeaderboardTop5(tab: String = _uiState.value.leaderboardTab) {
+        val normalizedTab = if (tab.equals("YESTERDAY", ignoreCase = true)) "YESTERDAY" else "TODAY"
+        val dateKey = if (normalizedTab == "YESTERDAY") {
+            com.example.data.CommunityManager.getYesterdayBusinessDayKey()
+        } else {
+            com.example.data.CommunityManager.getBusinessDayKey()
+        }
         viewModelScope.launch {
-            _uiState.update { it.copy(isLeaderboardLoading = true, leaderboardError = "") }
-            val res = com.example.data.CommunityManager.fetchTodayTop5(appContext)
+            _uiState.update {
+                it.copy(
+                    leaderboardTab = normalizedTab,
+                    leaderboardDateKey = dateKey,
+                    isLeaderboardLoading = true,
+                    leaderboardError = "",
+                    leaderboardEntries = if (it.leaderboardTab != normalizedTab) emptyList() else it.leaderboardEntries
+                )
+            }
+            val res = com.example.data.CommunityManager.fetchLeaderboardForDay(appContext, dateKey, limit = 10L)
             res.onSuccess { list ->
-                _uiState.update {
-                    it.copy(
-                        isLeaderboardLoading = false,
-                        leaderboardEntries = list,
-                        leaderboardError = ""
-                    )
+                _uiState.update { current ->
+                    if (current.leaderboardTab == normalizedTab && current.leaderboardDateKey == dateKey) {
+                        current.copy(
+                            isLeaderboardLoading = false,
+                            leaderboardEntries = list,
+                            leaderboardError = ""
+                        )
+                    } else {
+                        current
+                    }
                 }
             }.onFailure { err ->
-                _uiState.update {
-                    it.copy(
-                        isLeaderboardLoading = false,
-                        leaderboardError = err.message ?: "লিডারবোর্ড লোড করা যায়নি।"
-                    )
+                _uiState.update { current ->
+                    if (current.leaderboardTab == normalizedTab && current.leaderboardDateKey == dateKey) {
+                        current.copy(
+                            isLeaderboardLoading = false,
+                            leaderboardError = err.message ?: "লিডারবোর্ড লোড করা যায়নি।"
+                        )
+                    } else {
+                        current
+                    }
                 }
             }
         }
@@ -2495,8 +2703,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         walletStatusMsg = if (isSignUp) "✅ অ্যাকাউন্ট তৈরি হয়েছে!" else "✅ লগইন সফল হয়েছে!"
                     )
                 }
+                lastInitialVaultSyncedUid = profile.userUid
                 ensureWalletObservers(agentId)
                 startAppUpdateObserver(_uiState.value.adminUid, profile.userUid)
+                syncUserVaultInternal(
+                    agentId = agentId,
+                    userUid = profile.userUid,
+                    isFreshLogin = !isSignUp,
+                    showFeedbackToast = !isSignUp
+                )
             }.onFailure { err ->
                 _uiState.update {
                     it.copy(
@@ -2511,8 +2726,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun logoutWalletUser() {
         walletProfileJob?.cancel()
         walletHistoryJob?.cancel()
+        vaultSyncJob?.cancel()
+        vaultAutoSyncJob?.cancel()
         walletProfileJob = null
         walletHistoryJob = null
+        vaultSyncJob = null
+        vaultAutoSyncJob = null
+        lastInitialVaultSyncedUid = ""
         com.example.data.UserWalletManager.logoutUser(appContext)
         _uiState.update {
             it.copy(
@@ -2524,6 +2744,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 walletTotalOtps = 0L,
                 walletUserBlocked = false,
                 walletWithdrawHistory = emptyList(),
+                isVaultSyncing = false,
+                vaultSyncStatusText = "",
                 walletStatusMsg = "লগআউট সম্পন্ন হয়েছে।"
             )
         }
@@ -2699,6 +2921,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun setSheetMode(mode: Int) {
         sp.edit().putInt(KEY_SHEET_MODE, mode).apply()
         _uiState.update { it.copy(sheetModeType = mode) }
+        scheduleVaultBackup()
     }
 
     fun setSpeedMultiplier(speed: Float) {
@@ -2847,6 +3070,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 "✅ Password Saved!"
         }
         showToast(msg)
+        scheduleVaultBackup()
     }
 
     fun hasPasswordConfigured(): Boolean {
@@ -2903,12 +3127,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         } else {
             showToast("✅ কাস্টম নাম সেভ হয়েছে (${cappedLines.size}/${DefaultNameBank.MAX_NAME_POOL_SIZE})!")
         }
+        scheduleVaultBackup()
     }
 
     fun clearCustomNames() {
         sp.edit().remove(KEY_CUSTOM_NAMES_LIST).putInt(KEY_NAME_INDEX, 0).apply()
         _uiState.update { it.copy(customNamesList = "", activeDialog = ActiveDialog.None) }
         showToast("✅ ডিফল্ট নাম সক্রিয় করা হয়েছে!")
+        scheduleVaultBackup()
     }
 
     fun setAutoCreateGender(gender: String) {
@@ -2917,6 +3143,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(autoCreateGender = normalized) }
         val label = if (normalized == "female") "👩 Female" else "👨 Male"
         showToast("Auto Create Gender: $label")
+        scheduleVaultBackup()
     }
 
     fun setAutoCreatePlatform(platform: String) {
@@ -2935,6 +3162,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(mailModList = cleanList, dongVanApiKey = cleanApi, activeDialog = ActiveDialog.None)
         }
         showToast("Saved!")
+        scheduleVaultBackup()
     }
 
     fun onFbButtonClick() {
@@ -3014,7 +3242,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         fbAutoHeartbeatJob?.cancel()
         fbAutoHeartbeatJob = null
         _uiState.update { it.copy(isMbasicAutomationFlowActive = false) }
-        showToast("mbasic Create Account is disabled. Use FB button instead.")
+        _webCommands.tryEmit(WebCommand.LoadMainUrl("https://m.facebook.com"))
     }
 
     fun onAutoPpClick() {
@@ -4815,16 +5043,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (trimmed.isEmpty()) return false
         val compact = trimmed.replace(Regex("[\\s\\-]"), "").uppercase()
         if (!Regex("^[A-Z2-7]{16,64}$").matches(compact)) return false
-        val hasLower = trimmed.any { it in 'a'..'z' }
-        val hasDigit = compact.any { it in '2'..'7' }
+        if (compact.toSet().size < 4) return false
         val hasSep = trimmed.any { it.isWhitespace() || it == '-' }
-        if (hasLower && (hasSep || !hasDigit)) return false
         val stopWordRegex = Regex(
-            "\\b(your|code|from|this|into|that|with|will|help|copy|step|more|here|when|have|need|turn|only|text|then|next|done|back|open|apps|keep|safe|lost|even|just|also|each|most|some|such|many|very|much|well|make|like|time|look|work|used|uses)\\b",
+            "\\b(your|code|from|this|into|that|with|will|help|copy|step|more|here|when|have|need|turn|only|text|then|next|done|back|open|apps|keep|safe|lost|even|just|also|each|most|some|such|many|very|much|well|make|like|time|look|work|used|uses|scan|cant|auth|meta|setup|enter|manual|account|facebook|security|factor|please|again|phone)\\b",
             RegexOption.IGNORE_CASE
         )
         if (hasSep && stopWordRegex.containsMatchIn(trimmed)) return false
-        return !hasLower || hasDigit
+        return true
     }
 
     fun handleTwoFaKeyExtracted(secretKey: String) {
@@ -4840,13 +5066,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             copyToClipboard(appContext, "2FA_SECRET", cleanKey, showToast = false)
             showToast("Key: $cleanKey\nCode: $otpCode")
-            _webCommands.tryEmit(
-                WebCommand.EvalMainJs(
-                    "window.__twoFaLastSecret = ${JSONObject.quote(cleanKey)}; " +
-                        "window.generatedTotpCode = ${JSONObject.quote(otpCode)}; " +
-                        "if(window.twoFaPulse){window.twoFaPulse();}"
-                )
-            )
+            val syncJs = "window.__twoFaLastSecret = ${JSONObject.quote(cleanKey)}; " +
+                "window.generatedTotpCode = ${JSONObject.quote(otpCode)}; " +
+                "if(window.twoFaPulse){window.twoFaPulse();}"
+            _webCommands.tryEmit(WebCommand.EvalMainJs(syncJs))
+            _webCommands.tryEmit(WebCommand.EvalTwoFaJs(syncJs))
         } catch (_: Exception) {}
     }
 
@@ -5006,6 +5230,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         sp.edit().putString(KEY_SAVED_SHEET, updated).apply()
         _uiState.update { it.copy(savedSheetData = updated) }
         showToast("✅ শিটে সেভ হয়েছে! (View Sheet থেকে ডাউনলোড করতে পারবেন)")
+        scheduleVaultBackup()
     }
 
     fun clearSheetData() {
@@ -5016,6 +5241,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             .apply()
         _uiState.update { it.copy(savedSheetData = "", uidCheckStatuses = emptyMap()) }
         showToast("Cleared!")
+        scheduleVaultBackup()
     }
 
     fun removeSheetRowAt(index: Int) {
@@ -5031,6 +5257,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         saveUidCheckStatuses(updatedStatuses)
         _uiState.update { it.copy(savedSheetData = updated, uidCheckStatuses = updatedStatuses) }
         showToast("🗑️ Row #${index + 1} রিমুভ করা হয়েছে!")
+        scheduleVaultBackup()
     }
 
     fun removeDeadSheetRows() {
@@ -5062,6 +5289,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         saveUidCheckStatuses(cleanedStatuses)
         _uiState.update { it.copy(savedSheetData = updated, uidCheckStatuses = cleanedStatuses) }
         showToast("🧹 $removedCount টি নষ্ট/Dead রিমুভ করা হয়েছে!")
+        scheduleVaultBackup()
     }
 
     fun extractCleanUid(rawCol: String): String {
@@ -6199,8 +6427,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     if (hasVisibleCodeInput) return false;
 
-                    var hasWa = bodyLower.indexOf('whatsapp') !== -1 || bodyLower.indexOf('হোয়াটসঅ্যাপ') !== -1 || bodyLower.indexOf('व्हाट्सएप') !== -1;
-                    var hasSms = bodyLower.indexOf('send code via sms') !== -1 || bodyLower.indexOf('via sms') !== -1 || bodyLower.indexOf('text message (sms)') !== -1 || bodyLower.indexOf('carrier charges') !== -1 || bodyLower.indexOf('এসএমএসের মাধ্যমে') !== -1 || bodyLower.indexOf('एसएमएस के ज़रिए') !== -1;
+                    var hasWa = bodyLower.indexOf('whatsapp') !== -1 ||
+                        bodyLower.indexOf('হোয়াটসঅ্যাপ') !== -1 ||
+                        bodyLower.indexOf('হোয়াটসঅ্যাপ') !== -1 ||
+                        bodyLower.indexOf('व्हाट्सएप') !== -1 ||
+                        bodyLower.indexOf('واٹس ایپ') !== -1 ||
+                        bodyLower.indexOf('واتساب') !== -1 ||
+                        bodyLower.indexOf('واتس‌اپ') !== -1;
+                    var hasSms = bodyLower.indexOf('send code via sms') !== -1 ||
+                        bodyLower.indexOf('via sms') !== -1 ||
+                        bodyLower.indexOf('text message (sms)') !== -1 ||
+                        bodyLower.indexOf('sms') !== -1 && (bodyLower.indexOf('code') !== -1 || bodyLower.indexOf('কোড') !== -1 || bodyLower.indexOf('कोड') !== -1 || bodyLower.indexOf('کوڈ') !== -1 || bodyLower.indexOf('код') !== -1 || bodyLower.indexOf('código') !== -1 || bodyLower.indexOf('codigo') !== -1 || bodyLower.indexOf('kode') !== -1 || bodyLower.indexOf('رمز') !== -1 || bodyLower.indexOf('mã') !== -1 || bodyLower.indexOf('รหัส') !== -1 || bodyLower.indexOf('kod') !== -1 || bodyLower.indexOf('コード') !== -1 || bodyLower.indexOf('코드') !== -1 || bodyLower.indexOf('验证码') !== -1 || bodyLower.indexOf('驗證碼') !== -1) ||
+                        bodyLower.indexOf('carrier charges') !== -1 ||
+                        bodyLower.indexOf('এসএমএসের মাধ্যমে') !== -1 ||
+                        bodyLower.indexOf('एसएमएस के ज़रिए') !== -1;
                     if (bodyLower.indexOf('confirm your mobile number') !== -1 ||
                         bodyLower.indexOf('confirm your phone number') !== -1 ||
                         bodyLower.indexOf('choose how you want to confirm') !== -1 ||
@@ -6208,7 +6448,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         bodyLower.indexOf('send code via sms') !== -1 ||
                         bodyLower.indexOf('carrier charges may apply') !== -1 ||
                         bodyLower.indexOf('মোবাইল নম্বর নিশ্চিত করুন') !== -1 ||
+                        bodyLower.indexOf('ফোন নম্বর নিশ্চিত করুন') !== -1 ||
                         bodyLower.indexOf('अपना मोबाइल नंबर पुष्टि करें') !== -1 ||
+                        bodyLower.indexOf('اپنے موبائل نمبر کی تصدیق') !== -1 ||
+                        bodyLower.indexOf('تأكيد رقم هاتفك') !== -1 ||
+                        bodyLower.indexOf('تأكيد رقم الجوال') !== -1 ||
+                        bodyLower.indexOf('підтвердіть номер телефону') !== -1 ||
+                        bodyLower.indexOf('подтвердите номер телефона') !== -1 ||
+                        bodyLower.indexOf('konfirmasi nomor') !== -1 ||
+                        bodyLower.indexOf('sahkan nombor') !== -1 ||
+                        bodyLower.indexOf('kumpirmahin ang iyong') !== -1 ||
+                        bodyLower.indexOf('confirma tu número') !== -1 ||
+                        bodyLower.indexOf('confirme seu número') !== -1 ||
+                        bodyLower.indexOf('confirmez votre numéro') !== -1 ||
+                        bodyLower.indexOf('mobilnummer bestätigen') !== -1 ||
+                        bodyLower.indexOf('conferma il tuo numero') !== -1 ||
+                        bodyLower.indexOf('cep telefonu numaranı onayla') !== -1 ||
+                        bodyLower.indexOf('xác nhận số di động') !== -1 ||
+                        bodyLower.indexOf('ยืนยันหมายเลขโทรศัพท์') !== -1 ||
                         (bodyLower.indexOf('belongs to you') !== -1 && (hasWa || hasSms)) ||
                         (hasWa && hasSms)) {
                         return true;
@@ -6240,47 +6497,78 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                 // Multilingual Next / Sign Up / Continue keywords
                 var positiveWords = [
-                    'next', 'sign up', 'continue', 'get started', 'create',
-                    'পরবর্তী', 'সাইন আপ', 'চালিয়ে যান', 'এগিয়ে যান',
-                    'आगे', 'साइन अप', 'जारी रखें',
-                    'lanjut', 'lanjutkan', 'daftar', 'berikutnya',
-                    'siguiente', 'registrarte', 'continuar',
-                    'suivant', 's’inscrire', 's\'inscrire', 'continuer',
-                    'avançar', 'avancar', 'cadastre-se', 'cadastrar', 'continuar',
-                    'weiter', 'registrieren', 'fortfahren',
-                    'avanti', 'iscriviti', 'continua',
-                    'ileri', 'kaydol', 'devam',
-                    'tiếp', 'đăng ký', 'tiếp tục',
-                    'ถัดไป', 'สมัคร', 'ดำเนินการต่อ',
+                    'next', 'sign up', 'continue', 'get started', 'create', 'done', 'finish',
+                    'পরবর্তী', 'সাইন আপ', 'চালিয়ে যান', 'চালিয়ে যান', 'এগিয়ে যান', 'এগিয়ে যান', 'তৈরি করুন',
+                    'आगे', 'साइन अप', 'जारी रखें', 'आगे बढ़ें', 'बनाएं',
+                    'lanjut', 'lanjutkan', 'daftar', 'berikutnya', 'selesai',
+                    'siguiente', 'registrarte', 'continuar', 'empezar', 'crear',
+                    'suivant', 's’inscrire', 's\'inscrire', 'continuer', 'créer',
+                    'avançar', 'avancar', 'cadastre-se', 'cadastrar', 'criar',
+                    'weiter', 'registrieren', 'fortfahren', 'erstellen',
+                    'avanti', 'iscriviti', 'continua', 'crea',
+                    'ileri', 'kaydol', 'devam', 'oluştur',
+                    'tiếp', 'đăng ký', 'tiếp tục', 'tạo',
+                    'ถัดไป', 'สมัคร', 'ดำเนินการต่อ', 'สร้าง',
                     'التالي', 'تسجيل', 'متابعة', 'إنشاء',
-                    'далее', 'регистрация', 'продолжить',
-                    'далі', 'реєстрація',
-                    'seterusnya', 'daftar',
-                    'susunod', 'mag-sign up', 'magpatuloy',
-                    '次へ', '登録', '次へ進む',
-                    '다음', '가입', '계속',
-                    '下一步', '註冊', '注册', '继续', '繼續',
-                    'آگے', 'سائن اپ', 'جاری رکھیں',
-                    'بعدی', 'ثبت نام', 'ادامه',
-                    'अर्को', 'साइन अप',
-                    'पुढे', 'नोंदणी',
-                    'அடுத்து', 'பதிவு',
-                    'తదుపరి', 'సైన్ అప్',
-                    'આગળ', 'સાઇન અપ',
-                    'ਅੱਗੇ', 'ਸਾਈਨ ਅੱਪ',
-                    'ಮುಂದೆ', 'ಸೈನ್ ಅಪ್',
-                    'അടുത്തത്', 'സൈൻ അപ്പ്',
-                    'ඉදිරියට', 'ලියාපදිංචි',
-                    'ရှေ့သို့', 'बनाएं',
-                    'dalej', 'zarejestruj', 'volgende', 'nästa', 'neste', 'næste', 'seuraava', 'další', 'tovább', 'înainte', 'επόμενο'
+                    'далее', 'регистрация', 'продолжить', 'создать',
+                    'далі', 'реєстрація', 'продовжити', 'створити', 'зареєструватися',
+                    'наперад', 'рэгістрацыя', 'працягнуць',
+                    'напред', 'продължи', 'даље', 'dalje', 'nastavi', 'registracija',
+                    'seterusnya', 'teruskan', 'cipta',
+                    'susunod', 'mag-sign up', 'magpatuloy', 'gumawa',
+                    '次へ', '登録', '次へ進む', '作成',
+                    '다음', '가입', '계속', '만들기',
+                    '下一步', '註冊', '注册', '继续', '繼續', '创建', '建立',
+                    'آگے', 'سائن اپ', 'جاری رکھیں', 'بنائیں',
+                    'بعدی', 'ثبت نام', 'ادامه', 'ایجاد',
+                    'अर्को', 'अगाडि', 'खाता खोल्नुहोस्',
+                    'पुढे', 'नोंदणी', 'चालू ठेवा',
+                    'அடுத்து', 'பதிவு', 'தொடரவும்',
+                    'తదుపరి', 'సైన్ అప్', 'కొనసాగించండి',
+                    'આગળ', 'સાઇન અપ', 'ચાલુ રાખો',
+                    'ਅੱਗੇ', 'ਸਾਈਨ ਅੱਪ', 'ਜਾਰੀ ਰੱਖੋ',
+                    'ಮುಂದೆ', 'ಸೈನ್ ಅಪ್', 'ಮುಂದುವರಿಸಿ',
+                    'അടുത്തത്', 'സൈൻ അപ്പ്', 'തുടരുക',
+                    'ඉදිරියට', 'ලියාපදිංචි', 'දිගටම',
+                    'ရှေ့သို့', 'ဆက်သွား', 'အကောင့်ဖွင့်',
+                    'បន្ទាប់', 'ចុះឈ្មោះ', 'បន្ត',
+                    'dalej', 'zarejestruj', 'kontynuuj',
+                    'volgende', 'doorgaan', 'aanmelden',
+                    'nästa', 'fortsätt', 'neste', 'fortsett', 'næste', 'fortsæt', 'seuraava', 'jatka',
+                    'další', 'pokračovat', 'ďalej', 'pokračovať',
+                    'tovább', 'folytatás', 'înainte', 'continuă',
+                    'επόμενο', 'συνέχεια', 'εγγραφή',
+                    'הבא', 'המשך', 'הרשמה',
+                    'endelea', 'jisajili', 'gaba', 'ቀጥል', 'ተመዝገብ', 'შემდეგი', 'հաջորդը', 'келесі', 'keyingi', 'növbəti', 'volgende'
                 ];
 
                 var negativeWords = [
-                    'log in', 'login', 'already have', 'back', 'cancel', 'forgot', 'find your account', 'help', 'terms', 'cookies',
-                    'লগ ইন', 'ফিরে যান', 'বাতিল', 'পাসওয়ার্ড ভুলে গেছেন', 'ভুলে গেছেন',
-                    'masuk', 'kembali', 'iniciar sesión', 'volver', 'se connecter', 'retour',
-                    'entrar', 'voltar', 'anmelden', 'zurück', 'accedi', 'giriş', 'geri',
-                    'đăng nhập', 'เข้าสู่ระบบ', 'تسجيل الدخول', 'войти', 'назад'
+                    'log in', 'login', 'sign in', 'already have', 'back', 'cancel', 'forgot', 'forgotten', 'find your account', 'help', 'terms', 'cookies', 'privacy',
+                    'লগ ইন', 'ফিরে যান', 'বাতিল', 'পাসওয়ার্ড ভুলে গেছেন', 'পাসওয়ার্ড ভুলে গেছেন', 'ভুলে গেছেন', 'ইতিমধ্যে একটি অ্যাকাউন্ট', 'একাউন্ট আছে',
+                    'लॉग इन', 'पासवर्ड भूल', 'वापस', 'रद्द', 'पहले से अकाउंट',
+                    'لاگ ان', 'پاس ورڈ بھول', 'واپس', 'منسوخ', 'پہلے سے اکاؤنٹ',
+                    'ورود', 'فراموش', 'بازگشت', 'لغو',
+                    'masuk', 'log masuk', 'kembali', 'batal', 'lupa', 'sudah punya',
+                    'mag-log in', 'bumalik', 'kanselahin', 'nakalimutan',
+                    'iniciar sesión', 'volver', 'cancelar', 'olvidaste', 'ya tienes',
+                    'se connecter', 'connexion', 'retour', 'annuler', 'oublié',
+                    'entrar', 'voltar', 'cancelar', 'esqueceu', 'já tem',
+                    'anmelden', 'zurück', 'abbrechen', 'vergessen',
+                    'accedi', 'indietro', 'annulla', 'dimenticata',
+                    'giriş', 'geri', 'iptal', 'unuttun',
+                    'đăng nhập', 'quay lại', 'hủy', 'quên mật khẩu',
+                    'เข้าสู่ระบบ', 'ย้อนกลับ', 'ยกเลิก', 'ลืมรหัสผ่าน',
+                    'تسجيل الدخول', 'دخول', 'رجوع', 'إلغاء', 'نسيت كلمة',
+                    'войти', 'вход', 'назад', 'отмена', 'забыли пароль', 'уже есть',
+                    'увійти', 'вхід', 'назад', 'скасувати', 'забули пароль', 'вже є обліковий',
+                    'zaloguj', 'wstecz', 'anuluj', 'nie pamiętasz',
+                    'inloggen', 'terug', 'annuleren', 'wachtwoord vergeten',
+                    'přihlásit', 'zpět', 'zapomněli', 'conectează-te', 'înapoi', 'ai uitat',
+                    'bejelentkezés', 'vissza', 'elfelejtetted',
+                    'σύνδεση', 'πίσω', 'ξεχάσατε', 'התחבר', 'שכחת',
+                    '登录', '登入', '返回', '取消', '忘记密码', '忘記密碼',
+                    'ログイン', '戻る', 'キャンセル', 'パスワードを忘れた',
+                    '로그인', '뒤로', '취소', '비밀번호를 잊'
                 ];
 
                 function triggerNext() {
@@ -6382,8 +6670,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         var tp = (el.type || 'text').toLowerCase();
                         if (tp === 'password' || tp === 'hidden' || tp === 'radio' || tp === 'checkbox' || tp === 'submit' || tp === 'button' || tp === 'email' || tp === 'tel' || tp === 'date') continue;
                         var d = inputDescriptor(el);
-                        if (d.indexOf('first') !== -1 || d.indexOf('given') !== -1 || d.indexOf('প্রথম') !== -1) f = f || el;
-                        else if (d.indexOf('last') !== -1 || d.indexOf('surname') !== -1 || d.indexOf('family') !== -1 || d.indexOf('শেষ') !== -1 || d.indexOf('পদবি') !== -1) l = l || el;
+                        if (d.indexOf('first') !== -1 || d.indexOf('given') !== -1 || d.indexOf('প্রথম') !== -1 ||
+                            d.indexOf('पहला') !== -1 || d.indexOf('پہلا') !== -1 || d.indexOf('الاسم الأول') !== -1 ||
+                            d.indexOf('nombre') !== -1 || d.indexOf('prénom') !== -1 || d.indexOf('prenom') !== -1 ||
+                            d.indexOf('vorname') !== -1 || d.indexOf('nome') !== -1 && d.indexOf('sobrenome') === -1 && d.indexOf('cognome') === -1 ||
+                            d.indexOf('nama depan') !== -1 || d.indexOf('імя') !== -1 || d.indexOf('ім\'я') !== -1 || d.indexOf('ім’я') !== -1 ||
+                            d.indexOf('имя') !== -1 || d.indexOf('imię') !== -1 || d.indexOf('voornaam') !== -1 ||
+                            d.indexOf('tên') !== -1 || d.indexOf('ชื่อ') !== -1 && d.indexOf('นามสกุล') === -1 ||
+                            d.indexOf('pangalan') !== -1 || d.indexOf('ชื่อจริง') !== -1 || d.indexOf('adınız') !== -1) {
+                            f = f || el;
+                        } else if (d.indexOf('last') !== -1 || d.indexOf('surname') !== -1 || d.indexOf('family') !== -1 ||
+                            d.indexOf('শেষ') !== -1 || d.indexOf('পদবি') !== -1 || d.indexOf('অন্তিম') !== -1 ||
+                            d.indexOf('अंतिम') !== -1 || d.indexOf('उपनाम') !== -1 || d.indexOf('آخری') !== -1 ||
+                            d.indexOf('اسم العائلة') !== -1 || d.indexOf('اللقب') !== -1 || d.indexOf('نام خانوادگی') !== -1 ||
+                            d.indexOf('apellido') !== -1 || d.indexOf('nom de famille') !== -1 || d.indexOf('nachname') !== -1 ||
+                            d.indexOf('sobrenome') !== -1 || d.indexOf('cognome') !== -1 || d.indexOf('nama belakang') !== -1 ||
+                            d.indexOf('прізвище') !== -1 || d.indexOf('фамилия') !== -1 || d.indexOf('nazwisko') !== -1 ||
+                            d.indexOf('achternaam') !== -1 || d.indexOf('họ') !== -1 || d.indexOf('นามสกุล') !== -1 ||
+                            d.indexOf('apelyido') !== -1 || d.indexOf('soyad') !== -1) {
+                            l = l || el;
+                        }
                         visibleTextInputs.push(el);
                     }
                     if (isVisible(f) || isVisible(l)) {
@@ -6392,8 +6698,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     var bodyLower = document.body ? (document.body.innerText || '').toLowerCase() : '';
                     var looksNamePage = bodyLower.indexOf("what's your name") !== -1 || bodyLower.indexOf('whats your name') !== -1 ||
                         bodyLower.indexOf('তোমার নাম কী') !== -1 || bodyLower.indexOf('আপনার নাম কী') !== -1 ||
-                        bodyLower.indexOf('first name') !== -1 || bodyLower.indexOf('surname') !== -1;
-                    if (looksNamePage && visibleTextInputs.length >= 2) {
+                        bodyLower.indexOf('first name') !== -1 || bodyLower.indexOf('surname') !== -1 ||
+                        bodyLower.indexOf('як вас звати') !== -1 || bodyLower.indexOf('как вас зовут') !== -1 ||
+                        bodyLower.indexOf('आपका नाम क्या है') !== -1 || bodyLower.indexOf('آپ کا نام کیا ہے') !== -1 ||
+                        bodyLower.indexOf('ما اسمك') !== -1 || bodyLower.indexOf('siapa nama') !== -1 ||
+                        bodyLower.indexOf('cómo te llamas') !== -1 || bodyLower.indexOf('como te llamas') !== -1 ||
+                        bodyLower.indexOf('qual é o seu nome') !== -1 || bodyLower.indexOf('comment vous appelez') !== -1 ||
+                        bodyLower.indexOf('wie heißt du') !== -1 || bodyLower.indexOf('come ti chiami') !== -1 ||
+                        bodyLower.indexOf('adın ne') !== -1 || bodyLower.indexOf('tên bạn là gì') !== -1 ||
+                        bodyLower.indexOf('คุณชื่ออะไร') !== -1 || bodyLower.indexOf('お名前') !== -1 ||
+                        bodyLower.indexOf('이름') !== -1 || bodyLower.indexOf('你的姓名') !== -1 || bodyLower.indexOf('你叫什麼') !== -1;
+                    var inRegForm = !!document.querySelector('form[action*="/reg"], form[action*="/r.php"], form[action*="registration"]');
+                    if ((looksNamePage || (inRegForm && !isWebLoginPage())) && visibleTextInputs.length >= 2) {
                         return { first: visibleTextInputs[0], last: visibleTextInputs[1], full: null };
                     }
                     if (looksNamePage && visibleTextInputs.length === 1) {
@@ -6424,9 +6740,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
                     var birthdayDateInput = document.querySelector('input[name="birthday"], input[type="date"], input[name*="birthday"], input[aria-label*="birthday" i], input[placeholder*="birthday" i]');
-                    var ageInput = document.querySelector('input[name="birthday_age"], input[name="age"], input[id*="age"], input[aria-label*="age" i], input[placeholder*="age" i], input[placeholder*="বয়স" i], input[placeholder*="বয়স" i]');
+                    var ageInput = document.querySelector('input[name="birthday_age"], input[name="age"], input[id*="age"], input[aria-label*="age" i], input[placeholder*="age" i], input[placeholder*="বয়স" i], input[placeholder*="বয়স" i], input[placeholder*="उम्र" i], input[placeholder*="आयु" i], input[placeholder*="عمر" i], input[placeholder*="سن" i], input[placeholder*="umur" i], input[placeholder*="usia" i], input[placeholder*="edad" i], input[placeholder*="âge" i], input[placeholder*="idade" i], input[placeholder*="alter" i], input[placeholder*="età" i], input[placeholder*="yaş" i], input[placeholder*="tuổi" i], input[placeholder*="อายุ" i], input[placeholder*="вік" i], input[placeholder*="возраст" i], input[placeholder*="年齢" i], input[placeholder*="나이" i], input[placeholder*="年龄" i], input[placeholder*="年齡" i], input[placeholder*="wiek" i], input[placeholder*="leeftijd" i], input[placeholder*="vârsta" i], input[placeholder*="věk" i], input[placeholder*="életkor" i], input[placeholder*="ηλικία" i], input[placeholder*="גיל" i]');
                     var bodyLower = document.body ? (document.body.innerText || '').toLowerCase() : '';
-                    if (!isVisible(ageInput) && (bodyLower.indexOf('how old are you') !== -1 || bodyLower.indexOf('enter your age') !== -1 || bodyLower.indexOf("what's your age") !== -1 || bodyLower.indexOf('বয়স লিখুন') !== -1 || bodyLower.indexOf('বয়স লিখুন') !== -1)) {
+                    var looksAgePage = bodyLower.indexOf('how old are you') !== -1 ||
+                        bodyLower.indexOf('enter your age') !== -1 ||
+                        bodyLower.indexOf("what's your age") !== -1 ||
+                        bodyLower.indexOf('বয়স লিখুন') !== -1 || bodyLower.indexOf('বয়স লিখুন') !== -1 ||
+                        bodyLower.indexOf('আপনার বয়স') !== -1 || bodyLower.indexOf('আপনার বয়স') !== -1 ||
+                        bodyLower.indexOf('आपकी उम्र') !== -1 || bodyLower.indexOf('अपनी उम्र') !== -1 ||
+                        bodyLower.indexOf('آپ کی عمر') !== -1 || bodyLower.indexOf('كم عمرك') !== -1 ||
+                        bodyLower.indexOf('سنتان') !== -1 || bodyLower.indexOf('berapa umur') !== -1 ||
+                        bodyLower.indexOf('cuántos años') !== -1 || bodyLower.indexOf('quel âge') !== -1 ||
+                        bodyLower.indexOf('quantos anos') !== -1 || bodyLower.indexOf('wie alt') !== -1 ||
+                        bodyLower.indexOf('quanti anni') !== -1 || bodyLower.indexOf('kaç yaş') !== -1 ||
+                        bodyLower.indexOf('bao nhiêu tuổi') !== -1 || bodyLower.indexOf('คุณอายุเท่าไหร่') !== -1 ||
+                        bodyLower.indexOf('скільки вам років') !== -1 || bodyLower.indexOf('сколько вам лет') !== -1 ||
+                        bodyLower.indexOf('ご年齢') !== -1 || bodyLower.indexOf('나이') !== -1 || bodyLower.indexOf('你的年龄') !== -1;
+                    if (!isVisible(ageInput) && looksAgePage) {
                         var numInputs = document.querySelectorAll('input');
                         for (var ni = 0; ni < numInputs.length; ni++) {
                             var cand = numInputs[ni];
@@ -6436,9 +6766,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             }
                         }
                     }
-                    var textYear = document.querySelector('input[name="birthday_year"], input[placeholder*="Year" i], input[aria-label*="Year" i]');
-                    var textMonth = document.querySelector('input[name="birthday_month"], input[placeholder*="Month" i], input[aria-label*="Month" i]');
-                    var textDay = document.querySelector('input[name="birthday_day"], input[placeholder*="Day" i], input[aria-label*="Day" i]');
+                    var textYear = document.querySelector('input[name="birthday_year"], input[placeholder*="Year" i], input[aria-label*="Year" i], input[placeholder*="рік" i], input[placeholder*="год" i], input[placeholder*="বছর" i], input[placeholder*="वर्ष" i], input[placeholder*="سال" i], input[placeholder*="سنة" i], input[placeholder*="tahun" i], input[placeholder*="año" i], input[placeholder*="année" i], input[placeholder*="ano" i], input[placeholder*="jahr" i], input[placeholder*="anno" i], input[placeholder*="yıl" i], input[placeholder*="năm" i], input[placeholder*="ปี" i], input[placeholder*="年" i], input[placeholder*="년" i], input[placeholder*="rok" i], input[placeholder*="jaar" i]');
+                    var textMonth = document.querySelector('input[name="birthday_month"], input[placeholder*="Month" i], input[aria-label*="Month" i], input[placeholder*="місяць" i], input[placeholder*="месяц" i], input[placeholder*="মাস" i], input[placeholder*="महीना" i], input[placeholder*="مہینہ" i], input[placeholder*="شهر" i], input[placeholder*="bulan" i], input[placeholder*="mes" i], input[placeholder*="mois" i], input[placeholder*="mês" i], input[placeholder*="monat" i], input[placeholder*="mese" i], input[placeholder*="ay" i], input[placeholder*="tháng" i], input[placeholder*="เดือน" i], input[placeholder*="月" i], input[placeholder*="월" i], input[placeholder*="miesiąc" i], input[placeholder*="maand" i]');
+                    var textDay = document.querySelector('input[name="birthday_day"], input[placeholder*="Day" i], input[aria-label*="Day" i], input[placeholder*="день" i], input[placeholder*="দিন" i], input[placeholder*="दिन" i], input[placeholder*="دن" i], input[placeholder*="يوم" i], input[placeholder*="hari" i], input[placeholder*="día" i], input[placeholder*="jour" i], input[placeholder*="dia" i], input[placeholder*="tag" i], input[placeholder*="giorno" i], input[placeholder*="gün" i], input[placeholder*="ngày" i], input[placeholder*="วัน" i], input[placeholder*="日" i], input[placeholder*="일" i], input[placeholder*="dzień" i], input[placeholder*="dag" i]');
                     return { year: year, month: month, day: day, dateInput: birthdayDateInput, ageInput: ageInput, textYear: textYear, textMonth: textMonth, textDay: textDay };
                 }
 
@@ -6450,11 +6780,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     if (document.querySelector('input[name="login"], button[name="login"], input[name="pass"], input[autocomplete="current-password"]')) {
                         return true;
                     }
-                    if (bodyLower.indexOf('forgotten password') !== -1 ||
-                        bodyLower.indexOf('forgot password') !== -1 ||
-                        bodyLower.indexOf('পাসওয়ার্ড ভুলে গেছেন') !== -1 ||
-                        bodyLower.indexOf('lupa kata sandi') !== -1) {
-                        return true;
+                    var forgotKeywords = [
+                        'forgotten password', 'forgot password', 'forgot your password',
+                        'পাসওয়ার্ড ভুলে গেছেন', 'পাসওয়ার্ড ভুলে গেছেন', 'পাসওয়ার্ড ভুলে গিয়েছেন',
+                        'पासवर्ड भूल गए', 'پاس ورڈ بھول گئے', 'هل نسيت كلمة السر', 'نسيت كلمة المرور',
+                        'رمز عبور را فراموش', 'lupa kata sandi', 'lupa kata laluan', 'nakalimutan ang password',
+                        'olvidaste tu contraseña', '¿olvidaste', 'esqueceu a senha', 'mot de passe oublié',
+                        'passwort vergessen', 'password dimenticata', 'şifreni mi unuttun',
+                        'quên mật khẩu', 'ลืมรหัสผ่าน', 'забыли пароль', 'забули пароль',
+                        'не пам\'ятаєте пароль', 'не pamiętasz hasła', 'wachtwoord vergeten',
+                        'ai uitat parola', 'ξεχάσατε τον κωδικό', 'שכחת את הסיסמה',
+                        '忘记密码', '忘記密碼', 'パスワードを忘れた', '비밀번호를 잊'
+                    ];
+                    for (var fk = 0; fk < forgotKeywords.length; fk++) {
+                        if (bodyLower.indexOf(forgotKeywords[fk]) !== -1) return true;
                     }
                     return false;
                 }
@@ -6513,34 +6852,70 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     var createKeywords = [
                         'create new account', 'create account', 'create an account', 'new account', 'sign up for facebook', 'sign up',
                         'নতুন একাউন্ট তৈরি করুন', 'নতুন অ্যাকাউন্ট তৈরি করুন', 'নতুন অ্যাকাউন্ট তৈরি', 'নতুন একাউন্ট তৈরি', 'নতুন একাউন্ট খুলুন', 'অ্যাকাউন্ট তৈরি করুন', 'একাউন্ট তৈরি করুন', 'নতুন অ্যাকাউন্ট', 'নতুন একাউন্ট',
-                        'नया अकाउंट बनाएं', 'नया खाता बनाएं', 'खाता बनाएं', 'अकाउंट बनाएं',
+                        'नया अकाउंट बनाएं', 'नया खाता बनाएं', 'खाता बनाएं', 'अकाउंट बनाएं', 'नया खाता खोलें',
+                        'نیا اکاؤنٹ بنائیں', 'نیا اکاؤنٹ', 'اکاؤنٹ بنائیں',
+                        'ایجاد حساب جدید', 'ایجاد حساب', 'ساخت حساب جدید',
+                        'নতুন একাউন্ট', 'नयाँ खाता खोल्नुहोस्', 'नयाँ खाता बनाउनुहोस्',
+                        'नवीन खाते तयार करा', 'નવું એકાઉન્ટ બનાવો', 'ਨਵਾਂ ਖਾਤਾ ਬਣਾਓ',
+                        'புதிய கணக்கை உருவாக்க', 'புதிய கணக்கு', 'కొత్త ఖాతాను సృష్టించండి', 'ಹೊಸ ಖಾತೆ ರಚಿಸಿ', 'പുതിയ അക്കൗണ്ട് ഉണ്ടാക്കുക',
+                        'නව ගිණුමක් සාදන්න', 'အကောင့်အသစ်ဖွင့်ရန်', 'အကောင့်အသစ်', 'បង្កើតគណនីថ្មី',
                         'buat akun baru', 'buat akun', 'bikin akun baru',
+                        'cipta akaun baharu', 'buat akaun baharu', 'daftar akaun baharu',
+                        'gumawa ng bagong account', 'gumawa ng account',
                         'crear cuenta nueva', 'crear nueva cuenta', 'crear cuenta',
-                        'criar nova conta', 'criar conta',
+                        'criar nova conta', 'criar conta', 'crea un compte nou',
                         'créer un nouveau compte', 'créer un compte', 'créer nouveau compte',
-                        'neues konto erstellen', 'konto erstellen',
-                        'crea nuovo account', 'crea un nuevo account', 'crea un account',
-                        'yeni hesap oluştur', 'hesap oluştur',
+                        'neues konto erstellen', 'konto erstellen', 'skep nuwe rekening',
+                        'crea nuovo account', 'crea un nuovo account', 'crea un account',
+                        'yeni hesap oluştur', 'hesap oluştur', 'yeni hesab yarat',
                         'tạo tài khoản mới', 'tạo tài khoản',
                         'สร้างบัญชีใหม่', 'สร้างบัญชี',
                         'إنشاء حساب جديد', 'إنشاء حساب',
-                        'создать новый аккаунт', 'создать аккаунт',
-                        'نیا অ্যাকাউন্ট بنائیں', 'نیا اکاؤنٹ',
-                        '创建新账户', '创建新帐户', '创建帐户', '建立新帳號',
+                        'создать новый аккаунт', 'создать аккаунт', 'создать учетную запись',
+                        'створити обліковий запис', 'створити новий обліковий запис', 'створити акаунт', 'створити аккаунт',
+                        'стварыць новы ўліковы запіс', 'стварыць акаўнт',
+                        'създаване на нов акаунт', 'създай нов акаунт',
+                        'napravi novi nalog', 'napravite novi nalog', 'направи нови налог', 'kreiraj novi račun', 'ustvari nov račun',
+                        'жаңа аккаунт жасау', 'yangi hisob yaratish', 'ახალი ანგარიშის შექმნა', 'ստեղծել նոր հաշիվ',
+                        '创建新账户', '创建新帐户', '创建帐户', '建立新帳號', '建立帳號',
                         '新しいアカウントを作成', 'アカウントを作成',
                         '새 계정 만들기', '계정 만들기',
-                        'nieuwe account maken', 'skapa nytt konto', 'opprett ny konto', 'opret ny konto', 'luo uusi tili', 'utwórz nowe konto', 'creare cont nou'
+                        'nieuwe account maken', 'nieuw account maken', 'skapa nytt konto', 'opprett ny konto', 'opret ny konto', 'luo uusi tili',
+                        'utwórz nowe konto', 'creare cont nou', 'creează cont nou', 'vytvořit nový účet', 'vytvoriť nový účet', 'új fiók létrehozása',
+                        'δημιουργία νέου λογαριασμού', 'יצירת חשבון חדש', 'fungua akaunti mpya', 'tengeneza akaunti', 'ƙirƙiri sabon asusu', 'አዲስ መለያ ይፍጠሩ',
+                        'loo uus konto', 'izveidot jaunu kontu', 'sukurti naują paskyrą', 'búa til nýjan aðgang'
                     ];
 
                     for (var j = 0; j < btns.length; j++) {
                         var b = btns[j];
                         if (!isVisible(b)) continue;
                         var text = (b.innerText || b.value || b.getAttribute('aria-label') || '').trim().toLowerCase();
-                        if (!text || text.length > 70) continue;
+                        if (!text || text.length > 75) continue;
                         var isNeg = negativeWords.some(function(w) { return text.includes(w); });
                         if (isNeg) continue;
                         if (createKeywords.some(function(k) { return text.indexOf(k) !== -1; })) {
                             return b;
+                        }
+                    }
+
+                    // Structural language-independent fallback on mbasic/m login screens
+                    if (isWebLoginPage()) {
+                        var fallbackSelectors = [
+                            '[data-testid="open-registration-form-button"]',
+                            'a[href*="/reg"]',
+                            'a[href*="/r.php"]',
+                            'a[data-sigil*="reg"]',
+                            'a[class*="signup"]',
+                            'button[class*="signup"]'
+                        ];
+                        for (var fs = 0; fs < fallbackSelectors.length; fs++) {
+                            var fEls = document.querySelectorAll(fallbackSelectors[fs]);
+                            for (var fi = 0; fi < fEls.length; fi++) {
+                                var fb = fEls[fi];
+                                if (isVisible(fb) && (allowMbasic || !isMbasicLink(fb))) {
+                                    return fb;
+                                }
+                            }
                         }
                     }
                     return null;
@@ -6555,23 +6930,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                     var startedKeywords = [
                         'get started', 'get start', 'start', 'continue', 'next',
-                        'শুরু করুন', 'চালিয়ে যান', 'এগিয়ে যান', 'যোগ দিন', 'শুরু',
+                        'শুরু করুন', 'চালিয়ে যান', 'চালিয়ে যান', 'এগিয়ে যান', 'এগিয়ে যান', 'যোগ দিন', 'শুরু',
                         'शुरू करें', 'आगे बढ़ें', 'जारी रखें', 'आगे',
-                        'mulai', 'lanjutkan', 'berikutnya',
+                        'شروع کریں', 'آگے بڑھیں', 'جاری رکھیں', 'آگے',
+                        'شروع کنید', 'ادامه', 'بعدی',
+                        'सुरु गर्नुहोस्', 'अर्को', 'पुढे', 'सुरू करा',
+                        'தொடங்கு', 'அடுத்து', 'ప్రారంభించండి', 'తదుపరి', 'શરૂ કરો', 'આગળ', 'ਸ਼ੁਰੂ ਕਰੋ', 'ਅੱਗੇ',
+                        'ಪ್ರಾರಂಭಿಸಿ', 'ಮುಂದೆ', 'ആരംഭിക്കുക', 'അടുത്തത്', 'ආරම්භ කරන්න', 'ඉදිරියට',
+                        'စတင်ရန်', 'ရှေ့သို့', 'ចាប់ផ្តើម', 'បន្ទាប់',
+                        'mulai', 'mula', 'lanjutkan', 'berikutnya', 'seterusnya',
+                        'magsimula', 'susunod', 'magpatuloy',
                         'empezar', 'comenzar', 'continuar', 'siguiente',
                         'commencer', 'démarrer', 'continuer', 'suivant',
                         'começar', 'iniciar', 'avançar', 'continuar',
                         'loslegen', 'starten', 'weiter', 'fortfahren',
                         'inizia', 'continua', 'avanti',
-                        'başlayın', 'başla', 'devam', 'ileri',
+                        'başlayın', 'başla', 'devam', 'ileri', 'başlat',
                         'bắt đầu', 'tiếp tục', 'tiếp',
                         'เริ่มต้น', 'ดำเนินการต่อ', 'ถัดไป',
                         'ابدأ', 'بدء', 'متابعة', 'التالي',
                         'начать', 'далее', 'продолжить',
-                        'شروع کریں', 'आगे बढ़ें', 'جاری رکھیں',
-                        '开始', '继续', '下一步',
-                        '次へ', '始める',
-                        '시작하기', '시작', '계속'
+                        'почати', 'розпочати', 'далі', 'продовжити',
+                        'zaczynamy', 'rozpocznij', 'dalej', 'aan de slag', 'volgende',
+                        'începe', 'înainte', 'začít', 'další', 'kezdés', 'tovább',
+                        'ξεκινήστε', 'επόμενο', 'התחל', 'הבא',
+                        'anza', 'endelea', 'fara', 'ጀምር', 'ቀጥል',
+                        '开始', '開始', '继续', '繼續', '下一步',
+                        '次へ', '始める', '開始する',
+                        '시작하기', '시작', '계속', '다음'
                     ];
 
                     var selectors = [
@@ -6629,13 +7015,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     var phoneToggleKeywords = [
                         'sign up with mobile number', 'use mobile number', 'use your mobile number', 'mobile number instead',
                         'use phone number', 'use a phone number', 'phone number instead', 'sign up with phone',
-                        'মোবাইল নম্বর ব্যবহার করুন', 'ফোন নম্বর ব্যবহার করুন', 'মোবাইল নম্বর দিয়ে সাইন আপ'
+                        'মোবাইল নম্বর ব্যবহার করুন', 'ফোন নম্বর ব্যবহার করুন', 'মোবাইল নম্বর দিয়ে সাইন আপ', 'মোবাইল নম্বর দিয়ে সাইন আপ',
+                        'मोबाइल नंबर से साइन अप करें', 'मोबाइल नंबर का उपयोग करें', 'फ़ोन नंबर का उपयोग करें',
+                        'موبائل نمبر استعمال کریں', 'فون نمبر استعمال کریں', 'موبائل نمبر سے سائن اپ',
+                        'استخدام رقم الهاتف المحمول', 'التسجيل برقم الهاتف', 'استخدام رقم هاتف',
+                        'استفاده از شماره موبایل', 'استفاده از شماره تلفن',
+                        'daftar dengan nomor ponsel', 'gunakan nomor ponsel', 'gunakan nomor telepon',
+                        'guna nombor telefon', 'daftar dengan nombor telefon',
+                        'gumamit ng numero ng mobile', 'gumamit ng numero ng telepono',
+                        'registrarse con número de celular', 'usar número de celular', 'usar número de teléfono',
+                        'cadastre-se com número de celular', 'usar número de telefone', 'usar número de celular',
+                        's’inscrire avec un numéro de mobile', 's\'inscrire avec un numéro de mobile', 'utiliser un numéro de mobile',
+                        'mit handynummer registrieren', 'telefonnummer verwenden', 'mobilnummer verwenden',
+                        'iscriviti con il numero di cellulare', 'usa numero di cellulare',
+                        'cep telefonu numarasıyla kaydol', 'telefon numarası kullan',
+                        'đăng ký bằng số di động', 'sử dụng số di động', 'dùng số điện thoại',
+                        'สมัครด้วยหมายเลขมือถือ', 'ใช้หมายเลขโทรศัพท์', 'ใช้หมายเลขมือถือ',
+                        'зарегистрироваться по номеру телефона', 'использовать номер телефона', 'указать номер мобильного',
+                        'зареєструватися за номером телефону', 'використати номер телефону', 'використовувати номер мобільного',
+                        'zarejestruj się za pomocą numeru', 'użyj numeru telefonu',
+                        'telefoonnummer gebruiken', 'înregistrează-te cu numărul', 'použít telefonní číslo',
+                        'mobilszám használata', 'χρήση αριθμού κινητού', 'הרשם באמצעות מספר טלפון',
+                        '使用手机号注册', '使用手机号码', '使用手機號碼', '使用行動電話號碼',
+                        '携帯電話番号で登録', '電話番号を使用', '휴대폰 번호로 가입', '전화번호 사용'
                     ];
                     for (var i = 0; i < els.length; i++) {
                         var el = els[i];
                         if (!isVisible(el)) continue;
                         var txt = (el.innerText || el.value || el.getAttribute('aria-label') || '').trim().toLowerCase();
-                        if (!txt || txt.length > 60) continue;
+                        if (!txt || txt.length > 75) continue;
                         if (phoneToggleKeywords.some(function(k) { return txt.indexOf(k) !== -1; })) {
                             return el;
                         }
@@ -6994,12 +7402,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                     // Final Agree / Terms fallback if shown after Sign Up
                     var agreeList = [
-                        'i agree', 'agree', 'আমি সম্মত', 'সম্মত', 'আমি একমত', 'একমত', 'मैं सहमत हूँ', 'सहमत',
-                        'متفق ہوں', 'موافقم', 'saya setuju', 'setuju', 'sumasang-ayon',
-                        'acepto', 'j’accepte', 'j\'accepte', 'concordo', 'ich stimme zu',
-                        'accetto', 'kabul ediyorum', 'tôi đồng ý', 'ฉันตกลง', 'أوافق',
-                        'согласен', 'принимаю', 'погоджуюся', 'zgadzam się', 'akkoord',
-                        '동의', '同意', '同意する', 'অ্যাগ্রি', 'সাইন আপ'
+                        'i agree', 'agree', 'আমি সম্মত', 'সম্মত', 'আমি একমত', 'একমত', 'অ্যাগ্রি', 'সাইন আপ',
+                        'मैं सहमत हूँ', 'मैं सहमत हूं', 'सहमत', 'متفق ہوں', 'موافقم',
+                        'saya setuju', 'setuju', 'sumasang-ayon', 'acepto', 'estoy de acuerdo',
+                        'j’accepte', 'j\'accepte', 'accepte', 'concordo', 'ich stimme zu', 'stimme zu',
+                        'accetto', 'kabul ediyorum', 'kabul', 'tôi đồng ý', 'đồng ý', 'ฉันตกลง', 'ตกลง',
+                        'أوافق', 'موافق', 'согласен', 'принимаю', 'погоджуюся', 'я погоджуюся', 'приймаю',
+                        'zgadzam się', 'akkoord', 'sunt de acord', 'souhlasím', 'egyetértek',
+                        'συμφωνώ', 'אני מסכים', 'jag godkänner', 'jeg godtar', 'jeg accepterer', 'hyväksyn',
+                        'ninakubali', '동의', '同意', '同意する', '我同意'
                     ];
                     var agreeBtns = document.querySelectorAll('button, input[type="submit"], div[role="button"], a[role="button"]');
                     for (var aIdx = 0; aIdx < agreeBtns.length; aIdx++) {
@@ -7235,11 +7646,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (!window.generatedTotpCode && $quotedSessionOtp) {
                     window.generatedTotpCode = $quotedSessionOtp;
                 }
-                if (window.twoFaRunnerActive) {
+                var currentHref = location.href;
+                if (window.twoFaRunnerActive && window.__twoFaState) {
+                    if (window.__twoFaLastHref !== currentHref) {
+                        window.__twoFaLastHref = currentHref;
+                        window.__twoFaState.done = false;
+                        window.__twoFaState.methodAttempts = 0;
+                        window.__twoFaState.keyNextAttempts = 0;
+                        window.__twoFaState.introAttempts = 0;
+                        window.__twoFaState.manualRevealAttempts = 0;
+                    }
                     if (typeof window.twoFaPulse === 'function') window.twoFaPulse();
                     return;
                 }
                 window.twoFaRunnerActive = true;
+                window.__twoFaLastHref = currentHref;
 
                 var state = {
                     profile: false,
@@ -7254,6 +7675,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     lastMethodTryAt: 0,
                     introAttempts: 0,
                     lastIntroTryAt: 0,
+                    manualRevealAttempts: 0,
+                    lastManualRevealAt: 0,
                     key: false,
                     keyNextAttempts: 0,
                     lastKeyNextAt: 0,
@@ -7264,6 +7687,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     rejectedCode: '',
                     done: false
                 };
+                window.__twoFaState = state;
 
                 function isVisible(el) {
                     if (!el) return false;
@@ -7441,16 +7865,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 function isLikelyBase32Secret(raw) {
                     if (!raw) return false;
                     var trimmed = raw.trim();
-                    var compact = trimmed.replace(/[\s\-]/g, '');
-                    if (!/^[A-Z2-7]{16,64}$/i.test(compact)) return false;
-                    var hasLower = /[a-z]/.test(trimmed);
-                    var hasDigit = /[2-7]/.test(compact);
+                    var compact = trimmed.replace(/[\s\-]/g, '').toUpperCase();
+                    if (!/^[A-Z2-7]{16,64}$/.test(compact)) return false;
+                    var uniqueChars = {};
+                    var uCount = 0;
+                    for (var ci = 0; ci < compact.length; ci++) {
+                        var ch = compact.charAt(ci);
+                        if (!uniqueChars[ch]) { uniqueChars[ch] = 1; uCount++; }
+                    }
+                    if (uCount < 4) return false;
                     var hasSep = /[\s\-]/.test(trimmed);
-                    if (hasLower && (hasSep || !hasDigit)) return false;
-                    if (hasSep && /\b(your|code|from|this|into|that|with|will|help|copy|step|more|here|when|have|need|turn|only|text|then|next|done|back|open|apps|keep|safe|lost|even|just|also|each|most|some|such|many|very|much|well|make|like|time|look|work|used|uses)\b/i.test(trimmed)) {
+                    if (hasSep && /\b(your|code|from|this|into|that|with|will|help|copy|step|more|here|when|have|need|turn|only|text|then|next|done|back|open|apps|keep|safe|lost|even|just|also|each|most|some|such|many|very|much|well|make|like|time|look|work|used|uses|scan|cant|auth|meta|setup|enter|manual|account|facebook|security|factor|please|again|phone)\b/i.test(trimmed)) {
                         return false;
                     }
-                    return !hasLower || hasDigit;
+                    return true;
                 }
 
                 function findReal2FaSecretKey() {
@@ -7669,6 +8097,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 }, 400);
                             }
                             return;
+                        }
+                    }
+
+                    // 2b. Reveal manual setup key if Meta hides it behind "Can't scan this QR code?" / "Set up manually"
+                    if (!realKeyOnPage && !codeInputOnPage && state.manualRevealAttempts < 5 && (now - state.lastManualRevealAt > 1500)) {
+                        var revealReg = /can't scan|cannot scan|set up manually|enter a setup key|use a setup key|copy key|copy code|show key|skan করা যাচ্ছে না|ম্যানুয়ালি|কপি কী|কপি কোড/i;
+                        var revealNodes = document.querySelectorAll('a, button, div[role="button"], span[role="button"], span');
+                        for (var rv = 0; rv < revealNodes.length; rv++) {
+                            var rn = revealNodes[rv];
+                            if (!isVisible(rn)) continue;
+                            if (rn.children && rn.children.length > 2) continue;
+                            var rTxt = (rn.innerText || rn.getAttribute('aria-label') || '').trim();
+                            if (rTxt.length > 0 && rTxt.length <= 60 && revealReg.test(rTxt)) {
+                                state.lastManualRevealAt = now;
+                                state.manualRevealAttempts++;
+                                triggerClick(rn);
+                                return;
+                            }
                         }
                     }
 
@@ -7908,6 +8354,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun toggleBubbleProxy(enabled: Boolean) {
         sp.edit().putBoolean(KEY_BUBBLE_PROXY, enabled).apply()
         _uiState.update { it.copy(showBubbleProxy = enabled) }
+        checkOverlayPermissionOnBubbleEnable(enabled)
+    }
+    fun toggleBubbleMaster(enabled: Boolean) {
+        sp.edit().putBoolean(KEY_BUBBLE_MASTER, enabled).apply()
+        _uiState.update { it.copy(showBubbleMaster = enabled) }
         checkOverlayPermissionOnBubbleEnable(enabled)
     }
 
@@ -8178,6 +8629,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             .apply()
         _uiState.update { it.copy(savedSheetData = updated, activeDialog = ActiveDialog.None) }
         showToast("✅ Sheet Saved Successfully!")
+        scheduleVaultBackup()
     }
 
     fun showToast(msg: String) {
@@ -8207,6 +8659,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         agentLockObserverJob?.cancel()
         appUpdateObserverJob?.cancel()
         appUpdateDownloadJob?.cancel()
+        versionControlObserverJob?.cancel()
+        vaultSyncJob?.cancel()
+        vaultAutoSyncJob?.cancel()
         broadcastNoticesJob?.cancel()
         walletProfileJob?.cancel()
         walletHistoryJob?.cancel()
@@ -8260,6 +8715,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         private const val KEY_BUBBLE_NUMBER = "shortcut_bubble_number_v1"
         private const val KEY_BUBBLE_AUTO_LITE = "shortcut_bubble_autolite_v1"
         private const val KEY_BUBBLE_PROXY = "shortcut_bubble_proxy_v1"
+        private const val KEY_BUBBLE_MASTER = "shortcut_bubble_master_v1"
 
         const val DESKTOP_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"

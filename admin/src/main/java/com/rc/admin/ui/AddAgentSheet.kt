@@ -516,13 +516,14 @@ fun AddOrEditAgentSheet(
                             validationError = "কমপক্ষে যেকোনো একটি প্যানেলের API Key প্রদান করুন।"
                             return@Button
                         }
-                        val trimmedUrl = customChannelUrl.trim()
-                        if (channelMode == AdminAgentDoc.CHANNEL_MODE_CUSTOM &&
-                            !trimmedUrl.startsWith("https://", ignoreCase = true) &&
-                            !trimmedUrl.startsWith("http://", ignoreCase = true)
-                        ) {
-                            validationError = "কাস্টম চ্যানেল লিংক অবশ্যই https:// বা http:// দিয়ে শুরু হতে হবে।"
-                            return@Button
+                        val rawUrl = customChannelUrl.trim()
+                        val trimmedUrl = when {
+                            rawUrl.isEmpty() -> ""
+                            rawUrl.startsWith("https://", ignoreCase = true) || rawUrl.startsWith("http://", ignoreCase = true) -> rawUrl
+                            rawUrl.startsWith("@") -> "https://t.me/${rawUrl.removePrefix("@").trim()}"
+                            rawUrl.startsWith("t.me/", ignoreCase = true) || rawUrl.startsWith("telegram.me/", ignoreCase = true) || rawUrl.startsWith("www.", ignoreCase = true) -> "https://$rawUrl"
+                            rawUrl.contains(".") && !rawUrl.contains(" ") -> "https://$rawUrl"
+                            else -> rawUrl
                         }
                         val cleanUser = agentUsername.trim()
                         if (cleanUser.isNotEmpty() && cleanUser.length !in 2..40) {

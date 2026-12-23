@@ -82,11 +82,14 @@ service cloud.firestore {
 
     function isValidBroadcastNotice(data, uid) {
       return data.keys().hasAll(['adminUid', 'noticeSeqId', 'title', 'message', 'createdAt', 'updatedAt']) &&
-             data.keys().hasOnly(['adminUid', 'noticeSeqId', 'title', 'message', 'createdAt', 'updatedAt']) &&
+             data.keys().hasOnly(['adminUid', 'noticeSeqId', 'title', 'message', 'noticeType', 'mediaUrl', 'mediaType', 'createdAt', 'updatedAt']) &&
              data.adminUid is string && data.adminUid == uid &&
              data.noticeSeqId is int && data.noticeSeqId > 0 &&
              data.title is string && data.title.size() <= 100 &&
              data.message is string && data.message.size() >= 1 && data.message.size() <= 2000 &&
+             (!data.keys().hasAny(['noticeType']) || (data.noticeType is string && data.noticeType.size() <= 50)) &&
+             (!data.keys().hasAny(['mediaUrl']) || (data.mediaUrl is string && data.mediaUrl.size() <= 1000)) &&
+             (!data.keys().hasAny(['mediaType']) || (data.mediaType in ['none', 'text', 'image', 'video'])) &&
              data.createdAt is timestamp && data.createdAt <= request.time &&
              data.updatedAt is timestamp && data.updatedAt <= request.time;
     }
@@ -244,8 +247,33 @@ service cloud.firestore {
                     incoming().adminUid == existing().adminUid &&
                     incoming().createdAt == existing().createdAt &&
                     request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-                      'noticeSeqId', 'title', 'message', 'updatedAt'
+                      'noticeSeqId', 'title', 'message', 'noticeType', 'mediaUrl', 'mediaType', 'updatedAt'
                     ]);
+      allow delete: if isSignedIn() && existing().adminUid == request.auth.uid;
+    }
+
+    function isValidBroadcastMediaChunk(data, uid) {
+      return data.keys().hasAll(['adminUid', 'chunkIndex', 'totalChunks', 'data', 'mediaType', 'createdAt']) &&
+             data.keys().hasOnly(['adminUid', 'chunkIndex', 'totalChunks', 'data', 'mediaType', 'createdAt']) &&
+             data.adminUid is string && data.adminUid == uid &&
+             data.chunkIndex is int && data.chunkIndex >= 0 && data.chunkIndex < 400 &&
+             data.totalChunks is int && data.totalChunks >= 1 && data.totalChunks <= 400 &&
+             data.mediaType in ['image', 'video'] &&
+             data.data is string && data.data.size() >= 1 && data.data.size() <= 900000 &&
+             data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
+    match /broadcast_media/{noticeId}/chunks/{chunkId} {
+      allow get, list: if true;
+      allow create: if isSignedIn() &&
+                    isValidId(noticeId) &&
+                    isValidId(chunkId) &&
+                    isValidBroadcastMediaChunk(incoming(), request.auth.uid);
+      allow update: if isSignedIn() &&
+                    isValidId(noticeId) &&
+                    isValidId(chunkId) &&
+                    existing().adminUid == request.auth.uid &&
+                    isValidBroadcastMediaChunk(incoming(), request.auth.uid);
       allow delete: if isSignedIn() && existing().adminUid == request.auth.uid;
     }
 

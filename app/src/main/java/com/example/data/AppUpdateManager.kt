@@ -5,14 +5,23 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.util.Base64
 import androidx.core.content.FileProvider
+import com.google.firebase.firestore.DocumentReference
+import com.google.firebase.firestore.DocumentSnapshot
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
+import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
 
 sealed interface UpdateDownloadState {
@@ -62,10 +71,11 @@ object AppUpdateManager {
     ): Result<File> = withContext(Dispatchers.IO) {
         val appCtx = context.applicationContext
         val cleanUrl = apkUrl.trim()
-        if (!cleanUrl.startsWith("http://", ignoreCase = true) &&
-            !cleanUrl.startsWith("https://", ignoreCase = true)
-        ) {
-            return@withContext Result.failure(IllegalArgumentException("সঠিক APK লিংক পাওয়া যায়নি"))
+        val isDirectFirestore = cleanUrl.startsWith("rcfs://", ignoreCase = true)
+        val isHttp = cleanUrl.startsWith("http://", ignoreCase = true) ||
+            cleanUrl.startsWith("https://", ignoreCase = true)
+        if (!isDirectFirestore && !isHttp) {
+            return@withContext Result.failure(IllegalArgumentException("সঠিক APK সোর্স পাওয়া যায়নি"))
         }
 
         val updatesDir = File(appCtx.cacheDir, "updates").apply { mkdirs() }
@@ -78,6 +88,16 @@ object AppUpdateManager {
         val targetFile = File(updatesDir, "rc_update_v$versionCode.apk")
         val tempFile = File(updatesDir, "rc_update_v$versionCode.apk.part")
         if (tempFile.exists()) tempFile.delete()
+
+        if (isDirectFirestore) {
+            return@withContext downloadFromFirestoreChunks(
+                appCtx = appCtx,
+                rcfsUrl = cleanUrl,
+                tempFile = tempFile,
+                targetFile = targetFile,
+                onProgress = onProgress
+            )
+        }
 
         try {
             val request = Request.Builder()
@@ -125,6 +145,105 @@ object AppUpdateManager {
                 return@withContext Result.failure(
                     IllegalStateException("সঠিক APK ফাইল নয় (HTML/লিংক চেক করুন)")
                 )
+            }
+
+            if (targetFile.exists()) targetFile.delete()
+            if (!tempFile.renameTo(targetFile)) {
+                tempFile.copyTo(targetFile, overwrite = true)
+                tempFile.delete()
+            }
+            onProgress(100, targetFile.length(), targetFile.length())
+            Result.success(targetFile)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            tempFile.delete()
+            Result.failure(t)
+        }
+    }
+
+    private suspend fun getDocWithRetry(docRef: DocumentReference): DocumentSnapshot {
+        var attempt = 0
+        var lastErr: Throwable? = null
+        while (attempt < 3) {
+            try {
+                return docRef.get().await()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                lastErr = t
+                attempt++
+                if (attempt < 3) delay(450L * attempt)
+            }
+        }
+        throw lastErr ?: IllegalStateException("Firestore chunk fetch failed")
+    }
+
+    private suspend fun downloadFromFirestoreChunks(
+        appCtx: Context,
+        rcfsUrl: String,
+        tempFile: File,
+        targetFile: File,
+        onProgress: (percent: Int, downloaded: Long, total: Long) -> Unit
+    ): Result<File> {
+        return try {
+            val parts = rcfsUrl.removePrefix("rcfs://").trim().split("/")
+            if (parts.size < 4) {
+                return Result.failure(IllegalArgumentException("অকার্যকর ইন-অ্যাপ আপডেট পেলোড"))
+            }
+            val scopeId = parts[0].trim()
+            val updateId = parts[1].trim()
+            val totalChunks = parts[2].trim().toIntOrNull() ?: 0
+            val expectedBytes = parts[3].trim().toLongOrNull() ?: 0L
+            val expectedShaHex = parts.getOrNull(4)?.trim()?.lowercase().orEmpty()
+            if (scopeId.isEmpty() || updateId.isEmpty() || totalChunks <= 0) {
+                return Result.failure(IllegalArgumentException("আপডেট তথ্য অসম্পূর্ণ"))
+            }
+
+            val db = FirebaseManager.getFirestore(appCtx)
+            val ratesRef = db.collection("agents").document(scopeId).collection("rates")
+            val md = MessageDigest.getInstance("SHA-256")
+            var downloadedBytes = 0L
+
+            FileOutputStream(tempFile).use { output ->
+                val indices = (0 until totalChunks).toList()
+                for (wave in indices.chunked(4)) {
+                    val fetchedWave = coroutineScope {
+                        wave.map { idx ->
+                            async {
+                                val doc = getDocWithRetry(ratesRef.document("upd_chunk_${updateId}_$idx"))
+                                val b64 = doc.getString("data").orEmpty()
+                                if (b64.isBlank()) {
+                                    throw IllegalStateException("আপডেট অংশ #${idx + 1} পাওয়া যায়নি")
+                                }
+                                idx to Base64.decode(b64, Base64.DEFAULT)
+                            }
+                        }.awaitAll()
+                    }.sortedBy { it.first }
+
+                    for ((_, chunkBytes) in fetchedWave) {
+                        output.write(chunkBytes)
+                        md.update(chunkBytes)
+                        downloadedBytes += chunkBytes.size.toLong()
+                        val denom = if (expectedBytes > 0L) expectedBytes else totalChunks.toLong() * 620_000L
+                        val pct = ((downloadedBytes * 100L) / denom.coerceAtLeast(1L)).toInt().coerceIn(0, 99)
+                        onProgress(pct, downloadedBytes, expectedBytes)
+                    }
+                }
+                output.flush()
+            }
+
+            if (!tempFile.exists() || tempFile.length() < 64L * 1024L || !hasZipMagic(tempFile)) {
+                tempFile.delete()
+                return Result.failure(IllegalStateException("ডাউনলোড হওয়া APK ফাইলটি অসম্পূর্ণ বা নষ্ট হয়েছে"))
+            }
+
+            if (expectedShaHex.length == 64) {
+                val actualHex = md.digest().joinToString("") { "%02x".format(it) }
+                if (!actualHex.equals(expectedShaHex, ignoreCase = true)) {
+                    tempFile.delete()
+                    return Result.failure(IllegalStateException("APK ফাইল যাচাই ব্যর্থ হয়েছে, আবার চেষ্টা করুন"))
+                }
             }
 
             if (targetFile.exists()) targetFile.delete()

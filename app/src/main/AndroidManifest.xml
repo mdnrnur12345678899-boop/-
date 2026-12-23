@@ -65,6 +65,7 @@
         <service
             android:name=".OtpForegroundService"
             android:exported="false"
+            android:stopWithTask="false"
             android:foregroundServiceType="dataSync" />
 
         <service

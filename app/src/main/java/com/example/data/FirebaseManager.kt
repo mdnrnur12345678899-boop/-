@@ -1,7 +1,9 @@
 package com.example.data
 
 import android.content.Context
+import android.util.Base64
 import android.util.Log
+import java.io.File
 import androidx.annotation.Keep
 import com.example.R
 import com.google.firebase.Firebase
@@ -99,6 +101,8 @@ data class BroadcastNoticeDoc(
     val title: String = "",
     val message: String = "",
     val noticeType: String = "text",
+    val mediaUrl: String = "",
+    val mediaType: String = "none",
     @ServerTimestamp val createdAt: Timestamp? = null
 ) {
     fun toNoticeItem(): NoticeItem {
@@ -110,11 +114,18 @@ data class BroadcastNoticeDoc(
             else -> cleanTitle
         }
         val ts = createdAt?.seconds?.takeIf { it > 0L } ?: (noticeSeqId / 1000L)
+        val effType = when {
+            mediaType.equals("video", ignoreCase = true) || noticeType.equals("video", ignoreCase = true) -> "video"
+            mediaType.equals("image", ignoreCase = true) || noticeType.equals("photo", ignoreCase = true) -> "photo"
+            else -> noticeType.ifBlank { "text" }
+        }
         return NoticeItem(
             id = noticeSeqId,
             timeSec = ts,
-            type = noticeType.ifBlank { "text" },
-            text = combinedText
+            type = effType,
+            text = combinedText,
+            mediaUrl = mediaUrl.trim(),
+            mediaType = mediaType.trim().lowercase().ifEmpty { "none" }
         )
     }
 }
@@ -531,7 +542,12 @@ object FirebaseManager {
         if (!snap.exists()) return null
         val versionCode = (snap.get(K.fldVersionCode) as? Number)?.toInt() ?: 0
         val versionName = snap.getString(K.fldVersionName)?.trim().orEmpty()
-        val apkUrl = AgentLockManager.sanitizeHttpUrl(snap.getString(K.fldApkUrl).orEmpty())
+        val rawUrl = snap.getString(K.fldApkUrl)?.trim().orEmpty()
+        val apkUrl = if (rawUrl.startsWith("rcfs://", ignoreCase = true)) {
+            rawUrl
+        } else {
+            AgentLockManager.sanitizeHttpUrl(rawUrl)
+        }
         if (versionCode <= 0 || apkUrl.isEmpty()) return null
         return AppUpdateDoc(
             id = snap.id,
@@ -560,6 +576,21 @@ object FirebaseManager {
             val globalFlow = if (cleanAdmin.isNotEmpty()) {
                 db.collection(K.colAppUpdates)
                     .document(cleanAdmin)
+                    .snapshots()
+                    .map { snap -> parseAppUpdateSnap(snap) }
+                    .catch { e ->
+                        if (e is CancellationException) throw e
+                        emit(null)
+                    }
+            } else {
+                flowOf(null)
+            }
+
+            val adminRatesFallbackFlow = if (cleanAdmin.isNotEmpty()) {
+                db.collection(K.colAgents)
+                    .document(cleanAdmin)
+                    .collection(K.colAgentRates)
+                    .document("app_update")
                     .snapshots()
                     .map { snap -> parseAppUpdateSnap(snap) }
                     .catch { e ->
@@ -616,8 +647,13 @@ object FirebaseManager {
             }
 
             emitAll(
-                combine(globalFlow, userFlow, agentFallbackFlow, userRatesFallbackFlow) { globalDoc, userDoc, agentDoc, userRatesDoc ->
-                    val effectiveGlobal = selectEffectiveAppUpdate(globalDoc, agentDoc)
+                combine(globalFlow, adminRatesFallbackFlow, userFlow, agentFallbackFlow, userRatesFallbackFlow) { flows ->
+                    val globalDoc = flows[0]
+                    val adminRatesDoc = flows[1]
+                    val userDoc = flows[2]
+                    val agentDoc = flows[3]
+                    val userRatesDoc = flows[4]
+                    val effectiveGlobal = selectEffectiveAppUpdate(selectEffectiveAppUpdate(globalDoc, adminRatesDoc), agentDoc)
                     val effectiveUser = selectEffectiveAppUpdate(userDoc, userRatesDoc)
                     selectEffectiveAppUpdate(effectiveGlobal, effectiveUser)
                 }
@@ -679,6 +715,94 @@ object FirebaseManager {
             }
         } else null
         selectEffectiveAppUpdate(globalDoc, agentDoc)
+    }
+
+    data class VersionControlStatus(
+        val blockOldVersions: Boolean = false,
+        val minSupportedVersionCode: Int = 1,
+        val blockMessage: String = "আপনার অ্যাপটির পুরোনো ভার্সন বন্ধ করা হয়েছে। অনুগ্রহ করে নতুন ভার্সন আপডেট করুন।"
+    )
+
+    private const val PREF_VC_CACHE = "rc_version_control_cache"
+    private const val KEY_VC_BLOCK = "vc_block_old"
+    private const val KEY_VC_MIN = "vc_min_code"
+    private const val KEY_VC_MSG = "vc_msg"
+
+    fun getCachedVersionControlStatus(context: Context): VersionControlStatus {
+        val prefs = context.applicationContext.getSharedPreferences(PREF_VC_CACHE, Context.MODE_PRIVATE)
+        return VersionControlStatus(
+            blockOldVersions = prefs.getBoolean(KEY_VC_BLOCK, false),
+            minSupportedVersionCode = prefs.getInt(KEY_VC_MIN, 1).coerceAtLeast(1),
+            blockMessage = prefs.getString(KEY_VC_MSG, null)
+                ?.trim()
+                ?.ifBlank { "আপনার অ্যাপটির পুরোনো ভার্সন বন্ধ করা হয়েছে। অনুগ্রহ করে নতুন ভার্সন আপডেট করুন।" }
+                ?: "আপনার অ্যাপটির পুরোনো ভার্সন বন্ধ করা হয়েছে। অনুগ্রহ করে নতুন ভার্সন আপডেট করুন।"
+        )
+    }
+
+    private fun saveVersionControlCache(context: Context, status: VersionControlStatus) {
+        context.applicationContext.getSharedPreferences(PREF_VC_CACHE, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_VC_BLOCK, status.blockOldVersions)
+            .putInt(KEY_VC_MIN, status.minSupportedVersionCode.coerceAtLeast(1))
+            .putString(KEY_VC_MSG, status.blockMessage)
+            .apply()
+    }
+
+    private fun parseVersionControlSnap(snap: DocumentSnapshot): VersionControlStatus? {
+        if (!snap.exists()) return null
+        return VersionControlStatus(
+            blockOldVersions = snap.getBoolean("blockOldVersions") ?: false,
+            minSupportedVersionCode = (snap.get("minSupportedVersionCode") as? Number)?.toInt()
+                ?.coerceAtLeast(1) ?: 1,
+            blockMessage = snap.getString("blockMessage")?.trim().orEmpty()
+                .ifBlank { "আপনার অ্যাপটির পুরোনো ভার্সন বন্ধ করা হয়েছে। অনুগ্রহ করে নতুন ভার্সন আপডেট করুন।" }
+        )
+    }
+
+    fun observeVersionControl(
+        context: Context,
+        agentId: String,
+        adminUid: String
+    ): Flow<VersionControlStatus> {
+        val appCtx = context.applicationContext
+        val cleanAgent = agentId.trim()
+        val cleanAdmin = adminUid.trim()
+        val docIds = linkedSetOf<String>().apply {
+            if (cleanAgent.isNotBlank() && !cleanAgent.equals("__UNIVERSAL__", ignoreCase = true)) {
+                add(cleanAgent)
+            }
+            if (cleanAdmin.isNotBlank()) {
+                add(cleanAdmin)
+            }
+        }.toList()
+        if (docIds.isEmpty()) return flowOf(getCachedVersionControlStatus(appCtx))
+
+        return flow {
+            val db = getFirestore(appCtx)
+            val flows = docIds.map { docId ->
+                db.collection(K.colAgents)
+                    .document(docId)
+                    .collection(K.colAgentRates)
+                    .document("version_control")
+                    .snapshots()
+                    .map { snap -> parseVersionControlSnap(snap) }
+                    .catch { e ->
+                        if (e is CancellationException) throw e
+                        emit(null)
+                    }
+            }
+            emitAll(
+                combine(flows) { results ->
+                    val chosen = results.firstOrNull { it != null } ?: VersionControlStatus()
+                    saveVersionControlCache(appCtx, chosen)
+                    chosen
+                }
+            )
+        }.catch { e ->
+            if (e is CancellationException) throw e
+            emit(getCachedVersionControlStatus(appCtx))
+        }
     }
 
     enum class PhotoClaimStatus {
@@ -788,5 +912,67 @@ object FirebaseManager {
 
     suspend fun markPhotoClaimed(context: Context, photoKey: String) {
         claimPhotoAtomically(context, photoKey)
+    }
+
+    suspend fun fetchNoticeMediaToFile(
+        context: Context,
+        noticeId: String,
+        isVideo: Boolean
+    ): File? = withContext(Dispatchers.IO) {
+        val safeId = noticeId.trim().replace(Regex("[^a-zA-Z0-9_\\-]"), "")
+        if (safeId.isEmpty()) return@withContext null
+        val appCtx = context.applicationContext
+        val ext = if (isVideo) "mp4" else "jpg"
+        val outFile = File(appCtx.cacheDir, "notice_${if (isVideo) "vid" else "img"}_$safeId.$ext")
+        if (outFile.exists() && outFile.length() > 0L) {
+            return@withContext outFile
+        }
+        val tmpFile = File(appCtx.cacheDir, "${outFile.name}.tmp")
+        try {
+            val db = getFirestore(appCtx)
+            val snap = db.collection("broadcast_media")
+                .document(safeId)
+                .collection("chunks")
+                .get()
+                .await()
+            if (snap.isEmpty) return@withContext null
+            val orderedDocs = snap.documents.sortedBy { doc ->
+                (doc.get("chunkIndex") as? Number)?.toInt() ?: doc.id.toIntOrNull() ?: Int.MAX_VALUE
+            }
+            val expectedTotal = (orderedDocs.firstOrNull()?.get("totalChunks") as? Number)?.toInt() ?: orderedDocs.size
+            if (expectedTotal > 0 && orderedDocs.size < expectedTotal) {
+                return@withContext null
+            }
+            var wroteAny = false
+            tmpFile.outputStream().use { fos ->
+                for (doc in orderedDocs) {
+                    val part = doc.getString("data") ?: continue
+                    if (part.isNotEmpty()) {
+                        val decoded = Base64.decode(part, Base64.NO_WRAP)
+                        if (decoded.isNotEmpty()) {
+                            fos.write(decoded)
+                            wroteAny = true
+                        }
+                    }
+                }
+            }
+            if (!wroteAny || !tmpFile.exists() || tmpFile.length() == 0L) {
+                try { tmpFile.delete() } catch (_: Exception) {}
+                return@withContext null
+            }
+            if (outFile.exists()) outFile.delete()
+            if (!tmpFile.renameTo(outFile)) {
+                tmpFile.copyTo(outFile, overwrite = true)
+                tmpFile.delete()
+            }
+            outFile
+        } catch (ce: CancellationException) {
+            try { tmpFile.delete() } catch (_: Exception) {}
+            throw ce
+        } catch (e: Exception) {
+            try { tmpFile.delete() } catch (_: Exception) {}
+            handleFirestoreError(e, OperationType.LIST, "broadcast_media/$safeId/chunks")
+            null
+        }
     }
 }

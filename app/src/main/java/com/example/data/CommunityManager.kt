@@ -91,6 +91,10 @@ object CommunityManager {
         return fmt.format(Date(nowMs))
     }
 
+    fun getYesterdayBusinessDayKey(nowMs: Long = System.currentTimeMillis()): String {
+        return getBusinessDayKey(nowMs - 86_400_000L)
+    }
+
     fun getCachedLinks(context: Context): CommunityLinks {
         val sp = context.applicationContext.getSharedPreferences(PREF_COMMUNITY, Context.MODE_PRIVATE)
         return CommunityLinks(
@@ -182,32 +186,57 @@ object CommunityManager {
         } catch (_: Throwable) {}
     }
 
-    suspend fun fetchTodayTop5(context: Context): Result<List<LeaderboardEntry>> = withContext(Dispatchers.IO) {
-        val dateKey = getBusinessDayKey()
+    suspend fun fetchLeaderboardForDay(
+        context: Context,
+        dateKey: String,
+        limit: Long = 10L
+    ): Result<List<LeaderboardEntry>> = withContext(Dispatchers.IO) {
+        val cleanDate = dateKey.trim().ifBlank { getBusinessDayKey() }
+        val maxItems = limit.coerceIn(1L, 50L)
         try {
             val db = FirebaseManager.getFirestore(context.applicationContext)
-            val snap = db.collection(COL_LEADERBOARD)
-                .document(dateKey)
+            val entriesRef = db.collection(COL_LEADERBOARD)
+                .document(cleanDate)
                 .collection(COL_ENTRIES)
-                .orderBy("otpCount", Query.Direction.DESCENDING)
-                .limit(5)
-                .get()
-                .await()
-            val list = snap.documents.map { doc ->
+            val snap = try {
+                entriesRef
+                    .orderBy("otpCount", Query.Direction.DESCENDING)
+                    .limit(maxItems)
+                    .get()
+                    .await()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                entriesRef.limit(100).get().await()
+            }
+            val list = snap.documents.mapNotNull { doc ->
+                val rawCount = doc.get("otpCount")
+                val parsedCount = when (rawCount) {
+                    is Number -> rawCount.toLong()
+                    is String -> rawCount.trim().toLongOrNull() ?: 0L
+                    else -> 0L
+                }
+                if (parsedCount <= 0L) return@mapNotNull null
                 LeaderboardEntry(
                     entryId = doc.id,
                     displayName = doc.getString("displayName")?.takeIf { it.isNotBlank() } ?: doc.id,
                     agentName = doc.getString("agentName").orEmpty(),
-                    otpCount = (doc.get("otpCount") as? Number)?.toLong() ?: 0L,
-                    dateKey = doc.getString("dateKey").orEmpty().ifBlank { dateKey }
+                    otpCount = parsedCount,
+                    dateKey = doc.getString("dateKey").orEmpty().ifBlank { cleanDate }
                 )
             }
+                .sortedWith(compareByDescending<LeaderboardEntry> { it.otpCount }.thenBy { it.displayName.lowercase(Locale.US) })
+                .take(maxItems.toInt())
             Result.success(list)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Result.failure(e)
         }
+    }
+
+    suspend fun fetchTodayTop5(context: Context): Result<List<LeaderboardEntry>> {
+        return fetchLeaderboardForDay(context, getBusinessDayKey(), limit = 10L)
     }
 
     fun getLocalSenderId(context: Context): String {

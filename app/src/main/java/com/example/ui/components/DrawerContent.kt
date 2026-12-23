@@ -147,6 +147,7 @@ fun RcDrawerContent(
     onToggleBubbleSheet: (Boolean) -> Unit = {},
     onToggleBubbleAutoLite: (Boolean) -> Unit = {},
     onToggleBubbleProxy: (Boolean) -> Unit = {},
+    onToggleBubbleMaster: (Boolean) -> Unit = {},
     onOpenPermissionManager: () -> Unit = {},
     onOpenWallet: () -> Unit = {},
     onPickMusicFiles: () -> Unit = {},
@@ -196,8 +197,7 @@ fun RcDrawerContent(
                     )
                 )
                 .verticalScroll(rememberScrollState())
-                .statusBarsPadding()
-                .navigationBarsPadding()
+                .let { if (LocalInFloatingOverlay.current) it else it.statusBarsPadding().navigationBarsPadding() }
                 .padding(horizontal = 11.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
@@ -1077,6 +1077,13 @@ fun RcDrawerContent(
                     checked = state.showBubbleProxy,
                     onCheckedChange = onToggleBubbleProxy,
                     testTag = "menu_shortcut_proxy",
+                    modifier = Modifier.weight(1f)
+                )
+                NeonBubbleChip(
+                    title = "Hub",
+                    checked = state.showBubbleMaster,
+                    onCheckedChange = onToggleBubbleMaster,
+                    testTag = "menu_shortcut_master",
                     modifier = Modifier.weight(1f)
                 )
                 Surface(

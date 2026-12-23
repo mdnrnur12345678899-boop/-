@@ -78,6 +78,7 @@ import androidx.compose.material.icons.filled.Phone
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.VpnLock
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -85,6 +86,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.OutlinedButton
@@ -139,6 +141,7 @@ import com.example.data.NoticeItem
 import com.example.data.NoticeManager
 import com.example.data.OtpManager
 import com.example.data.RcAuthGateScreen
+import com.example.data.UpdateDownloadState
 import com.example.data.Z
 import com.example.data.authStateFlow
 import com.example.data.copyToClipboard
@@ -150,6 +153,7 @@ import com.example.ui.components.AppUpdatePromptDialog
 import com.example.ui.components.BackgroundActiveWebView
 import com.example.ui.components.ControlPanel
 import com.example.ui.components.HalfScreenSheetEditor
+import com.example.ui.components.LocalInFloatingOverlay
 import com.example.ui.components.RcDialogsHost
 import com.example.ui.components.RcDrawerContent
 import com.example.ui.components.WalletStartupAuthScreen
@@ -161,6 +165,7 @@ import com.example.viewmodel.MainViewModel
 import com.example.viewmodel.WebCommand
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -170,7 +175,12 @@ import java.io.File
 
 class MainActivity : ComponentActivity() {
 
+    companion object {
+        const val EXTRA_HUB_ACTION = "extra_hub_action"
+    }
+
     private val viewModel: MainViewModel by viewModels()
+    private val pendingHubAction = MutableStateFlow<String?>(null)
     private var fileUploadCallback: ValueCallback<Array<Uri>>? = null
     private var pendingCsvExportData: String? = null
 
@@ -253,6 +263,7 @@ class MainActivity : ComponentActivity() {
             val notices by NoticeManager.notices.collectAsStateWithLifecycle()
             val unreadNoticeCount by NoticeManager.unreadCount.collectAsStateWithLifecycle()
             val noticeError by NoticeManager.errorStatus.collectAsStateWithLifecycle()
+            val hubAction by pendingHubAction.collectAsStateWithLifecycle()
             val agentLockConfig = remember { AgentLockManager.getConfig(this@MainActivity) }
 
             LaunchedEffect(Unit) {
@@ -306,7 +317,9 @@ class MainActivity : ComponentActivity() {
                         } catch (_: Exception) {
                             viewModel.showToast("❌ মিউজিক/ভিডিও ফাইল পিকার খোলা যায়নি!")
                         }
-                    }
+                    },
+                    pendingHubAction = hubAction,
+                    onConsumeHubAction = { pendingHubAction.value = null }
                 )
             }
         }
@@ -377,6 +390,11 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+        val hubAction = intent?.getStringExtra(EXTRA_HUB_ACTION)?.trim()
+        if (!hubAction.isNullOrEmpty()) {
+            intent.removeExtra(EXTRA_HUB_ACTION)
+            pendingHubAction.value = hubAction
+        }
     }
 
     fun tryAutoCopyPendingOtp(delayRetryOnNoFocus: Boolean = true) {
@@ -442,7 +460,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private fun applyFacebookLocaleCookies(locale: String, flushAsync: Boolean = true) {
+internal fun applyFacebookLocaleCookies(locale: String, flushAsync: Boolean = true) {
     try {
         val cm = CookieManager.getInstance()
         cm.setAcceptCookie(true)
@@ -462,7 +480,7 @@ private fun applyFacebookLocaleCookies(locale: String, flushAsync: Boolean = tru
     } catch (_: Throwable) {}
 }
 
-private fun readMergedFacebookCookies(): String? {
+internal fun readMergedFacebookCookies(): String? {
     return try {
         val cm = CookieManager.getInstance()
         val merged = LinkedHashMap<String, String>()
@@ -488,7 +506,7 @@ private fun readMergedFacebookCookies(): String? {
     }
 }
 
-private fun handleSpecialUrlOverride(
+internal fun handleSpecialUrlOverride(
     view: WebView?,
     rawUrl: String?,
     fallbackDefaultUrl: String,
@@ -565,7 +583,9 @@ fun RcCreateFbApp(
     onRequestFileChooser: (ValueCallback<Array<Uri>>?) -> Boolean,
     onExportCsv: (String, String) -> Unit,
     onPickCustomPpFolder: () -> Unit,
-    onPickMusicFiles: () -> Unit = {}
+    onPickMusicFiles: () -> Unit = {},
+    pendingHubAction: String? = null,
+    onConsumeHubAction: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val palette = LocalRcPalette.current
@@ -652,6 +672,28 @@ fun RcCreateFbApp(
         androidx.compose.runtime.withFrameNanos { }
         mountDrawerContent = true
         try { (context as? ComponentActivity)?.reportFullyDrawn() } catch (_: Throwable) {}
+    }
+
+    LaunchedEffect(pendingHubAction) {
+        val action = pendingHubAction?.trim()?.lowercase().orEmpty()
+        if (action.isEmpty()) return@LaunchedEffect
+        when (action) {
+            "menu" -> {
+                mountDrawerContent = true
+                androidx.compose.runtime.withFrameNanos { }
+                drawerState.open()
+                val cur = viewModel.uiState.value
+                if (cur.isAgentLocked && cur.agentId.isNotBlank()) {
+                    viewModel.ensureWalletObservers(cur.agentId, forceRefresh = true)
+                }
+            }
+            "console" -> viewModel.openDialog(ActiveDialog.ConsoleViewer)
+            "auto_pp" -> viewModel.onAutoPpClick()
+            "notices" -> viewModel.openDialog(ActiveDialog.Notices)
+            "tools" -> viewModel.openDialog(ActiveDialog.SpeedSelector)
+            "music" -> viewModel.openDialog(ActiveDialog.MusicPlayer)
+        }
+        onConsumeHubAction()
     }
 
     LaunchedEffect(state.isCheckEnabled, state.checkConcurrency) {
@@ -1285,6 +1327,9 @@ fun RcCreateFbApp(
                 onToggleBubbleProxy = { enabled ->
                     viewModel.toggleBubbleProxy(enabled)
                 },
+                onToggleBubbleMaster = { enabled ->
+                    viewModel.toggleBubbleMaster(enabled)
+                },
                 onOpenPermissionManager = {
                     scope.launch { drawerState.close() }
                     viewModel.openDialog(ActiveDialog.PermissionManager)
@@ -1344,11 +1389,12 @@ fun RcCreateFbApp(
                 .fillMaxSize()
                 .background(palette.panelBackground)
         ) {
+        val inFloatingOverlay = LocalInFloatingOverlay.current
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .background(palette.panelBackground)
-                .navigationBarsPadding()
+                .let { if (inFloatingOverlay) it else it.navigationBarsPadding() }
                 .imePadding()
         ) {
             ControlPanel(
@@ -2019,9 +2065,10 @@ fun RcCreateFbApp(
             val anyBubbleVisible = state.showBubbleGen ||
                 state.showBubbleSheet ||
                 state.showBubbleAutoLite ||
-                state.showBubbleProxy
+                state.showBubbleProxy ||
+                state.showBubbleMaster
 
-            if (anyBubbleVisible) {
+            if (anyBubbleVisible && !LocalInFloatingOverlay.current) {
                 BoxWithConstraints(
                     modifier = Modifier
                         .fillMaxSize()
@@ -2105,7 +2152,7 @@ fun RcCreateFbApp(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .navigationBarsPadding()
+                        .let { if (LocalInFloatingOverlay.current) it else it.navigationBarsPadding() }
                         .imePadding()
                         .zIndex(40f),
                     contentAlignment = Alignment.BottomCenter
@@ -2241,8 +2288,14 @@ fun RcCreateFbApp(
         onSubmitWithdraw = { method, account, amountText ->
             viewModel.submitWalletWithdraw(method, account, amountText)
         },
+        onSyncVaultNow = {
+            viewModel.syncVaultNow()
+        },
         onRefreshLeaderboard = {
             viewModel.loadLeaderboardTop5()
+        },
+        onSelectLeaderboardTab = { tab ->
+            viewModel.loadLeaderboardTop5(tab)
         },
         onSubmitSupportTicket = { category, subject, message, senderTelegram, screenshotBase64, onDone ->
             viewModel.submitSupportTicket(category, subject, message, senderTelegram, screenshotBase64, onDone)
@@ -2274,6 +2327,7 @@ fun RcCreateFbApp(
     if (pendingUpdate != null &&
         pendingUpdate.versionCode > BuildConfig.VERSION_CODE &&
         state.isAppEnabled &&
+        !state.isVersionBlocked &&
         (pendingUpdate.mandatory || state.updateDismissedVersionCode != pendingUpdate.versionCode)
     ) {
         AppUpdatePromptDialog(
@@ -2283,6 +2337,227 @@ fun RcCreateFbApp(
             onInstallReady = { viewModel.launchDownloadedUpdateApk() },
             onDismissLater = { viewModel.dismissUpdatePromptTemporarily() }
         )
+    }
+
+    // Full-Screen Old Version Blocked Overlay (when Admin disables older versions)
+    if (state.isVersionBlocked && state.isAppEnabled) {
+        val exitAppAction = {
+            try {
+                context.stopService(Intent(context, OtpForegroundService::class.java))
+            } catch (_: Exception) {}
+            val act = context as? android.app.Activity
+            act?.finishAndRemoveTask() ?: act?.finishAffinity()
+            Unit
+        }
+
+        BackHandler(enabled = true) {
+            exitAppAction()
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color(0xF5020617))
+                .clickable(enabled = true, onClick = {})
+                .padding(24.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 460.dp),
+                shape = RoundedCornerShape(18.dp),
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A))
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(22.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(64.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFF0C4A6E)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.SystemUpdate,
+                            contentDescription = "Update Required",
+                            tint = Color(0xFF38BDF8),
+                            modifier = Modifier.size(34.dp)
+                        )
+                    }
+
+                    Text(
+                        text = "পুরোনো ভার্সন বন্ধ করা হয়েছে",
+                        fontWeight = FontWeight.ExtraBold,
+                        fontSize = 18.sp,
+                        color = Color.White,
+                        textAlign = TextAlign.Center
+                    )
+
+                    Surface(
+                        color = Color(0xFF1E293B),
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text(
+                            text = if (pendingUpdate != null && pendingUpdate.versionCode > BuildConfig.VERSION_CODE) {
+                                "Current: v${BuildConfig.VERSION_NAME}  →  Available: v${pendingUpdate.versionName} (Code ${pendingUpdate.versionCode})"
+                            } else {
+                                "Current Version: v${BuildConfig.VERSION_NAME} (Code ${BuildConfig.VERSION_CODE})"
+                            },
+                            color = Color(0xFF7DD3FC),
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                        )
+                    }
+
+                    Text(
+                        text = state.versionBlockMessage,
+                        fontSize = 13.5.sp,
+                        color = Color(0xFFCBD5E1),
+                        textAlign = TextAlign.Center,
+                        lineHeight = 19.sp
+                    )
+
+                    if (pendingUpdate != null && pendingUpdate.notes.isNotBlank()) {
+                        Text(
+                            text = pendingUpdate.notes,
+                            fontSize = 12.sp,
+                            color = Color(0xFF94A3B8),
+                            textAlign = TextAlign.Center
+                        )
+                    }
+
+                    when (val ds = state.updateDownloadState) {
+                        is UpdateDownloadState.Downloading -> {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                if (ds.totalBytes > 0L) {
+                                    LinearProgressIndicator(
+                                        progress = { (ds.progressPercent.coerceIn(0, 100)) / 100f },
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                } else {
+                                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                }
+                                Text(
+                                    text = if (ds.totalBytes > 0L) {
+                                        "Downloading update... ${ds.progressPercent}%"
+                                    } else {
+                                        "Downloading update..."
+                                    },
+                                    fontSize = 12.sp,
+                                    color = Color(0xFF38BDF8),
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.align(Alignment.CenterHorizontally)
+                                )
+                            }
+                        }
+                        is UpdateDownloadState.ReadyToInstall -> {
+                            Text(
+                                text = "✅ আপডেট ডাউনলোড হয়েছে! ইনস্টল করতে নিচে চাপুন।",
+                                fontSize = 12.sp,
+                                color = Color(0xFF34D399),
+                                fontWeight = FontWeight.SemiBold,
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                        is UpdateDownloadState.Error -> {
+                            Text(
+                                text = "❌ ${ds.message}",
+                                fontSize = 12.sp,
+                                color = Color(0xFFFCA5A5),
+                                fontWeight = FontWeight.SemiBold,
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                        UpdateDownloadState.Idle -> Unit
+                    }
+
+                    if (pendingUpdate != null &&
+                        pendingUpdate.versionCode > BuildConfig.VERSION_CODE &&
+                        pendingUpdate.apkUrl.isNotBlank()
+                    ) {
+                        val ds = state.updateDownloadState
+                        Button(
+                            onClick = {
+                                if (ds is UpdateDownloadState.ReadyToInstall) {
+                                    viewModel.launchDownloadedUpdateApk()
+                                } else {
+                                    viewModel.startInAppUpdateDownload()
+                                }
+                            },
+                            enabled = ds !is UpdateDownloadState.Downloading,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("version_blocked_update_button"),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0284C7)),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Text(
+                                text = when (ds) {
+                                    is UpdateDownloadState.Downloading -> "ডাউনলোড হচ্ছে..."
+                                    is UpdateDownloadState.ReadyToInstall -> "এখনই Install করুন (v${pendingUpdate.versionName})"
+                                    is UpdateDownloadState.Error -> "আবার চেষ্টা করুন"
+                                    UpdateDownloadState.Idle -> "সরাসরি Update করুন (v${pendingUpdate.versionName})"
+                                },
+                                fontWeight = FontWeight.ExtraBold,
+                                color = Color.White
+                            )
+                        }
+                    }
+
+                    if (state.telegramChannelUrl.isNotBlank()) {
+                        OutlinedButton(
+                            onClick = {
+                                LinkGuard.openChannelUrl(context, state.telegramChannelUrl)
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("version_blocked_telegram_button"),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.Send,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                                tint = Color(0xFF7DD3FC)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Telegram চ্যানেলে যান",
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFF7DD3FC)
+                            )
+                        }
+                    }
+
+                    OutlinedButton(
+                        onClick = exitAppAction,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("version_blocked_exit_button"),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text(
+                            text = "অ্যাপ বন্ধ করুন",
+                            fontWeight = FontWeight.Bold,
+                            color = Color(0xFFCBD5E1)
+                        )
+                    }
+                }
+            }
+        }
     }
 
     // Full-Screen App OFF Maintenance / Telegram Join Overlay

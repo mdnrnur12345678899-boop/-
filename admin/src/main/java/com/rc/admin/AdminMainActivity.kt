@@ -181,8 +181,8 @@ class AdminMainActivity : ComponentActivity() {
                                     onRemoveAgent = { agent ->
                                         viewModel.removeAgent(uid, agent)
                                     },
-                                    onSendBroadcastNotice = { title, message, done ->
-                                        viewModel.sendBroadcastNotice(uid, title, message, done)
+                                    onSendBroadcastNotice = { title, message, mediaUrl, mediaType, mediaUri, done ->
+                                        viewModel.sendBroadcastNotice(uid, title, message, mediaUrl, mediaType, mediaUri, done)
                                     },
                                     onDeleteBroadcastNotice = { noticeId ->
                                         viewModel.deleteBroadcastNotice(noticeId)
@@ -209,7 +209,23 @@ class AdminMainActivity : ComponentActivity() {
                                     onDismissBuiltApk = { viewModel.dismissBuiltApkSheet() },
                                     onUserSearchQueryChange = { query -> viewModel.setUserSearchQuery(query) },
                                     onSelectUserAgentFilter = { agentId -> viewModel.setSelectedUserAgentFilter(agentId) },
-                                    onToggleUserBlock = { user, blocked -> viewModel.toggleAgentUserBlocked(user, blocked) }
+                                    onToggleUserBlock = { user, blocked -> viewModel.toggleAgentUserBlocked(user, blocked) },
+                                    onResetUserPassword = { user, newPass, done -> viewModel.resetAgentUserPassword(user, newPass, done) },
+                                    onSaveVersionControl = { blockOld, minCode, msg, done ->
+                                        viewModel.saveVersionControl(uid, blockOld, minCode, msg, done)
+                                    },
+                                    onDirectPushBuiltApk = { verCode, verName, notes, mandatory, targetAg, done ->
+                                        viewModel.publishDirectBuiltApkUpdate(uid, verCode, verName, notes, mandatory, targetAg, done)
+                                    },
+                                    onBuildUniversalApk = { verName, done ->
+                                        viewModel.buildUpdateApkForTarget(uid, null, verName, done)
+                                    },
+                                    onPublishAppUpdate = { verCode, verName, apkUrl, notes, mandatory, targetAgId, targetAgName, done ->
+                                        viewModel.publishAppUpdate(uid, verCode, verName, apkUrl, notes, mandatory, targetAgId, targetAgName, done)
+                                    },
+                                    onClearAppUpdate = { targetAgId, done ->
+                                        viewModel.clearAppUpdate(uid, targetAgId, done)
+                                    }
                                 )
                             }
                         }
